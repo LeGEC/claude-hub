@@ -212,8 +212,78 @@ function add(node) {
 
 function details(summary, body) {
   const d = el("details");
-  d.append(el("summary", "", summary), el("pre", "", body));
+  d.append(el("summary", "", summary), copyable(el("pre", "", body), body));
   return d;
+}
+
+// --- Block buttons (copy, rendered/raw): shown when the mouse is over the block ---
+
+function blockActions(...buttons) {
+  const bar = el("div", "block-actions");
+  bar.append(...buttons);
+  return bar;
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  const t = document.body.appendChild(el("textarea")); // fallback: a page served over plain http on a non-loopback name
+  t.value = text;
+  t.select();
+  const ok = document.execCommand("copy");
+  t.remove();
+  if (!ok) throw new Error("copy refused");
+}
+
+function copyButton(text) {
+  const b = el("button", "", "Copy");
+  b.type = "button";
+  b.title = "Copy this block";
+  b.onclick = async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    try {
+      await copyText(text);
+      b.textContent = "Copied";
+    } catch (err) {
+      console.error(err);
+      b.textContent = "Copy failed";
+    }
+    setTimeout(() => { b.textContent = "Copy"; }, 1200);
+  };
+  return b;
+}
+
+// Wraps a block (a <pre>) with a copy button.
+function copyable(node, text) {
+  const w = el("div", "has-actions");
+  w.append(node, blockActions(copyButton(text)));
+  return w;
+}
+
+// A reply of Claude: Markdown, with a rendered/raw toggle and a copy button.
+// Each code block has its own copy button.
+function addMarkdown(text) {
+  const box = add(el("div", "msg assistant has-actions"));
+  const rendered = el("div", "md");
+  rendered.append(renderMarkdown(text));
+  for (const pre of rendered.querySelectorAll("pre")) {
+    const w = el("div", "has-actions");
+    pre.replaceWith(w);
+    w.append(pre, blockActions(copyButton(pre.textContent)));
+  }
+  const raw = el("pre", "raw", text);
+  raw.hidden = true;
+  const toggle = el("button", "", "Raw");
+  toggle.type = "button";
+  toggle.title = "Show the Markdown source";
+  toggle.onclick = () => {
+    const showRaw = raw.hidden;
+    raw.hidden = !showRaw;
+    rendered.hidden = showRaw;
+    toggle.textContent = showRaw ? "Rendered" : "Raw";
+    toggle.title = showRaw ? "Show the rendered Markdown" : "Show the Markdown source";
+  };
+  box.append(rendered, raw, blockActions(toggle, copyButton(text)));
 }
 
 function toolSummary(name, input) {
@@ -239,7 +309,7 @@ function renderToolUse(name, input) {
   const d = el("details", "bash");
   const summary = d.appendChild(el("summary", "", i.description ? `Bash: ${i.description}` : "Bash"));
   summary.append(el("div", "cmd-preview", preview(i.command)));
-  d.append(el("pre", "", i.command));
+  d.append(copyable(el("pre", "", i.command), i.command));
   return d;
 }
 
@@ -317,12 +387,12 @@ function renderAssistantText(text) {
   let last = 0;
   for (const m of text.matchAll(VIEW_BLOCK)) {
     const before = text.slice(last, m.index).trim();
-    if (before) add(el("div", "msg assistant", before));
+    if (before) addMarkdown(before);
     renderView(m[1]);
     last = m.index + m[0].length;
   }
   const rest = last ? text.slice(last).trim() : text;
-  if (rest) add(el("div", "msg assistant", rest));
+  if (rest) addMarkdown(rest);
 }
 
 function renderView(html) {
@@ -348,7 +418,8 @@ window.addEventListener("message", (ev) => {
 function renderInput(d) {
   if (d.type === "user") {
     const c = d.message.content;
-    add(el("div", "msg user", typeof c === "string" ? c : resultText(c)));
+    const text = typeof c === "string" ? c : resultText(c);
+    add(el("div", "msg user has-actions", text)).append(blockActions(copyButton(text)));
   } else if (d.type === "control_response") {
     const r = d.response.response || {};
     const answers = r.updatedInput && r.updatedInput.answers;
@@ -409,8 +480,8 @@ function renderPermission(requestId, req) {
   card.append(el("strong", "", plan ? "Claude proposes a plan" : `Permission: ${req.display_name || req.tool_name}`));
   if (req.description) card.append(el("div", "", req.description));
   if (req.decision_reason) card.append(el("div", "muted", req.decision_reason));
-  if (plan) card.append(el("div", "plan", input.plan));
-  else card.append(el("pre", "", JSON.stringify(req.input, null, 2)));
+  if (plan) card.append(copyable(el("div", "plan", input.plan), input.plan));
+  else card.append(copyable(el("pre", "", JSON.stringify(req.input, null, 2)), JSON.stringify(req.input, null, 2)));
   const buttons = card.appendChild(el("div", "buttons"));
   const allow = buttons.appendChild(el("button", "", plan ? "Approve" : "Allow"));
   allow.onclick = () => answerRequest(requestId, { allow: true });

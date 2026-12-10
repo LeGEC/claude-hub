@@ -13,7 +13,7 @@ func TestWebAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{`id="agents"`, `id="sessions"`, `id="new-session"`, `id="new-session-open"`, `<dialog id="new-session-dialog"`, `name="claude"`, `id="transcript"`, `id="composer"`, `id="interrupt"`, `id="stop"`, `id="resume"`} {
+	for _, id := range []string{`id="agents"`, `id="sessions"`, `id="new-session"`, `id="new-session-open"`, `<dialog id="new-session-dialog"`, `name="claude"`, `id="transcript"`, `id="composer"`, `id="interrupt"`, `id="stop"`, `id="resume"`, `id="requests"`, `src="markdown.js"`} {
 		if !strings.Contains(string(index), id) {
 			t.Errorf("index.html lacks %s", id)
 		}
@@ -22,8 +22,18 @@ func TestWebAssets(t *testing.T) {
 	if err != nil {
 		t.Skip("node not found: app.js syntax not checked")
 	}
-	if out, err := exec.Command(node, "--check", "web/app.js").CombinedOutput(); err != nil {
-		t.Errorf("app.js: %v\n%s", err, out)
+	for _, f := range []string{"web/app.js", "web/markdown.js"} {
+		if out, err := exec.Command(node, "--check", f).CombinedOutput(); err != nil {
+			t.Errorf("%s: %v\n%s", f, err, out)
+		}
+	}
+	// The Markdown renderer builds the expected DOM, and never HTML from the text.
+	if out, err := exec.Command(node, "testdata/markdown_test.js", "web/markdown.js").CombinedOutput(); err != nil {
+		t.Errorf("markdown.js: %v\n%s", err, out)
+	}
+	js, _ := webFS.ReadFile("web/markdown.js")
+	if strings.Contains(string(js), "innerHTML") || strings.Contains(string(js), "insertAdjacentHTML") {
+		t.Error("markdown.js inserts HTML")
 	}
 }
 
