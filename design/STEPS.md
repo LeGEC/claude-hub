@@ -225,3 +225,15 @@
 - Not covered: a new hub that hangs (SPEC, open questions); the launched
   agents after a take back (same code as at startup, no test).
 - Status: done.
+
+## 13. Agents of another build
+
+- Goal: acceptance criteria 27–30: an agent becomes a new build without
+  the loss of its sessions; where it cannot, a session moves to another
+  agent; the transcripts outlive the agent process.
+- Path: the agent executes the new binary in place on an `upgrade` frame,
+  with the sessions, the pipes of the Claude processes and the daemon's
+  socket passed through a state file; log files in the state directory,
+  loaded at startup; `POST /api/sessions/{id}/move` (stop, then start with
+  `resume`).
+- Status: planned.

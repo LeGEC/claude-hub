@@ -72,7 +72,8 @@ A local orchestrator for Claude Code sessions:
 - `claude-hub hub` — the hub.
 - `claude-hub agent` — the agent. It runs one Claude process per session.
 - `claude-hub vk VM` — asks the running hub to start an agent in a vk microVM.
-- `claude-hub upgrade` — asks the running hub to hand over to a new build.
+- `claude-hub upgrade` — asks the running hub to hand over to a new build,
+  or, with `--agent NAME`, asks an agent to become a new build.
 - `claude-hub version` — prints the build hash and the protocol version.
 
 ### Where a session runs
@@ -123,6 +124,8 @@ frames are multiplexed by session id.
 | `stop` | hub → agent | `session` | Kill the Claude process. |
 | `event` | agent → hub | `session`, `seq`, `src`, `data` | One log entry. |
 | `shutdown` | hub → agent | | Kill the Claude processes and exit. Version 2. |
+| `upgrade` | hub → agent | `path` | Become the binary at `path` (default: the agent's own path), and keep the sessions: see "Agent upgrade". Version 3. |
+| `error` | agent → hub | `error` | The agent could not do the last `upgrade`. Version 3. |
 
 After `welcome`, the agent announces each of its sessions and sends its
 complete log again. The hub ignores the entries it already has (by `seq`).
@@ -141,6 +144,7 @@ that the agent does not know, with an error that names both versions.
 |---|---|
 | 1 | `hello` to `event`. |
 | 2 | `version` and `build` in `hello`; `shutdown`. |
+| 3 | `upgrade`, and `error` from the agent. |
 
 ### Agent
 
@@ -160,7 +164,7 @@ that the agent does not know, with an error that names both versions.
 - With `unix:` or `tcp:`, the agent connects again (with a delay) when the
   connection fails or closes; the sessions continue in the meantime. With
   `stdio`, the hub connects again: see "Detached agent".
-- The logs stay in the agent's memory until it exits.
+- The logs are in the agent's memory, and in files: see "Log files".
 - `--orphan-timeout D`: an agent that has had no hub connection for `D`
   kills its sessions and exits. `0` means never. Default: 30 minutes with
   `stdio`, never with `unix:` or `tcp:`.
@@ -193,10 +197,81 @@ stream:
 
 The socket is private to the user, as the stdio stream was: no token.
 
+### Log files
+
+The agent also writes each session log to a file, so that the transcripts
+outlive the agent process (a crash, the orphan delay, a restart of the VM
+with a persistent disk):
+
+- `DIR/logs/NAME/SESSION.jsonl`, with `DIR` the `--state-dir` (default:
+  `claude-hub` in the user cache directory) and `NAME` the agent name. The
+  first line is `{"start": FRAME, "time": T}` (the `start` frame); each
+  other line is one log entry, `{"src": S, "data": D}`, appended when the
+  entry is made.
+- At startup, the agent loads the files of its name. A session with no
+  `exit` entry lost its Claude process with the previous agent: the agent
+  adds `{"type":"exit","code":-1,"error":"the agent restarted"}`. The hub
+  then shows the session as `exited`, with its transcript and its Claude
+  session id, so it can be resumed.
+- At startup, the agent removes the files of the sessions that ended more
+  than 7 days ago.
+- If the directory cannot be written (a read-only sandbox), the agent says
+  so once and keeps the logs in memory only.
+
+Two agents with the same name and the same state directory share these
+files: give them different names.
+
 A wrapper that kills its process tree when its command ends (bwrap with
 `--unshare-pid` or `--die-with-parent`) also kills the daemon: there, the
 sessions still end with the stream. Whether `vk exec` and the guest agent
 leave the daemon alive is not verified (see STEPS).
+
+### Agent upgrade
+
+A new build of the hub works with the agents of an older build (see
+"Versions"), so an agent is upgraded only when it must be, and without the
+loss of its sessions: the agent process **executes the new binary in
+place** (`exec`). The process id does not change, so the Claude processes
+stay its children, and their pipes stay open.
+
+On an `upgrade` frame, the agent:
+
+1. Runs `PATH version` (at most 5 s). If it fails, the agent answers with
+   an `error` frame and continues.
+2. Closes the hub connection, and stops reading Claude's output: each
+   reader ends at its next read, and keeps the bytes of an incomplete line.
+3. Writes a state file (mode 0600, in the temporary directory): for each
+   session, the `start` frame, the log, and, if Claude runs, its process
+   id, the descriptors of its stdin and stdout (duplicates that stay open
+   across `exec`) and the incomplete line; the descriptor of the daemon's
+   socket; the plugin directory.
+4. Executes `PATH` with its own arguments, and the path of the state file
+   in `CLAUDE_HUB_AGENT_STATE`.
+
+The new process reads the state file, removes it, takes the descriptors
+and continues: it reads Claude's output from where the old one stopped,
+and connects to the hub again (or listens on the same socket, for a
+daemon). The hub sees a reconnection, with another `build` in `hello`.
+
+If `exec` fails, the agent closes the duplicates, reads Claude's output
+again and connects again.
+
+`POST /api/agents/{name}/upgrade` (`claude-hub upgrade --agent NAME`) sends
+the frame. For an agent in a vk microVM, the hub first installs its own
+binary in the VM and sends that path; for the others it sends no path: the
+agent executes the file at its own path, which a build in place has
+replaced. Then the hub waits until the agent is connected again; it
+starts a launched agent again itself (the attach process ended with the
+connection). It returns the agent's new build, or the agent's error.
+
+**Moving a session.** Where the upgrade in place is not possible (an agent
+of version 1 or 2), a session moves to a new agent that sees the same
+files: `POST /api/sessions/{id}/move` with `{agent}` stops the session,
+waits for the end of its Claude process, and starts a new session on the
+other agent with `resume` set to the Claude session id, and the same
+directory, model, permission mode and command. Claude keeps the
+conversation; only a turn in progress is lost. The old session stays in
+the list, `exited`.
 
 ### Hub
 
@@ -440,6 +515,7 @@ be a loopback name or address (protection against DNS rebinding).
 | Method, path | Body | Result |
 |---|---|---|
 | `GET /api/agents` | | `[{name, host, claude, sessions, version, build, launched}]` |
+| `POST /api/agents/{name}/upgrade` | | `{build}`: the agent runs the new binary and is connected again. 409 if its version is below 3; 502 with the agent's error. |
 | `DELETE /api/agents/{name}` | | 204: the agent got `shutdown` and is removed from the launched-agents file. 404 if it is neither connected nor in the file; 409 if its version is below 2. |
 | `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, permission_mode, pending}]` |
 | `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume, claude}` | `{id}` |
@@ -449,6 +525,7 @@ be a loopback name or address (protection against DNS rebinding).
 | `POST /api/sessions/{id}/permission-mode` | `{mode}` | 204; 400 for an unknown mode. Claude's answer is in the log. |
 | `POST /api/sessions/{id}/model` | `{model}` | 204; Claude's answer (full name, or an error) is in the log. |
 | `POST /api/sessions/{id}/stop` | | 204 |
+| `POST /api/sessions/{id}/move` | `{agent}` | `{id}`: the new session, on that agent, which resumes the Claude session. 409 if the session has no Claude session id yet. |
 | `POST /api/vk` | `{vm, name, user, claude, orphan_timeout}` | `{agent}`, when the agent in the VM is connected |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. |
 | `GET /api/version` | | `{build, version, upgrade_from, upgrade_build, upgrade_available}`: this hub, and the file of `--upgrade-from`. |
@@ -605,6 +682,18 @@ the stream-json protocol.
 26. For a takeover request with no `version`, the old hub exits after
     `done`.
 
+27. An agent whose binary was replaced executes the new one on
+    `claude-hub upgrade --agent`: same process id, same Claude process, the
+    hub shows the new build, the log continues with no lost and no doubled
+    entry, and the session takes a new message. The same for a detached
+    agent, whose daemon keeps its socket.
+28. An `upgrade` to a file that does not run is refused by the agent: the
+    hub returns the agent's error, and the session continues.
+29. A session moves to another agent: the old one exits, and the new one
+    is started with the Claude session id to resume, in the same directory.
+30. An agent that starts again with the same state directory announces the
+    sessions of the previous process as `exited`, with their logs.
+
 ## Open questions
 
 - A message from a view back to the session (for example a form result).
@@ -612,8 +701,9 @@ the stream-json protocol.
 
 - A "add a vk VM" control in the GUI.
 
-- A limit on the size of the logs in the agent's memory, and persistence of
-  the logs across an agent restart.
+- A limit on the size of the logs in the agent's memory.
+- An agent whose build differs from the hub's is not upgraded by itself,
+  and the GUI does not show it.
 - "Always allow" answers (`permission_suggestions` of the request).
 - A launched agent whose stream ends while the hub runs (VM restart) is
   not started again by itself: `claude-hub vk VM` does it.
