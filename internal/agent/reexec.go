@@ -22,8 +22,9 @@ const StateEnv = "CLAUDE_HUB_AGENT_STATE"
 // state is the content of the state file.
 type state struct {
 	Sessions []savedSession `json:"sessions"`
-	Plugin   string         `json:"plugin,omitempty"` // the temporary plugin directory
-	Listener int            `json:"listener"`         // descriptor of the daemon's socket, or -1
+	Plugin   string         `json:"plugin,omitempty"`  // the temporary plugin directory
+	BinTmp   string         `json:"bin_tmp,omitempty"` // the temporary binary directory
+	Listener int            `json:"listener"`          // descriptor of the daemon's socket, or -1
 }
 
 type savedSession struct {
@@ -42,22 +43,14 @@ type savedEntry struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// upgradeTarget checks the binary of an upgrade: path, or this agent's own
-// path, must run "version".
-func upgradeTarget(path string) (string, error) {
-	if path == "" {
-		self, err := os.Executable()
-		if err != nil {
-			return "", err
-		}
-		path = self
-	}
+// checkBinary checks the binary of an upgrade: it must run "version".
+func checkBinary(path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, path, "version").CombinedOutput(); err != nil {
-		return "", fmt.Errorf("upgrade refused: `%s version` failed (%v): %.200s", path, err, out)
+		return fmt.Errorf("upgrade refused: `%s version` failed (%v): %.200s", path, err, out)
 	}
-	return path, nil
+	return nil
 }
 
 // dupFD returns a duplicate of f's descriptor that stays open across exec.
@@ -84,7 +77,7 @@ func (a *Agent) reexec(ln net.Listener) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	path := a.upgradeTo
-	st := state{Plugin: a.tmpPlugin, Listener: -1}
+	st := state{Plugin: a.tmpPlugin, BinTmp: a.binTmp, Listener: -1}
 	var dups []int
 	dup := func(f interface {
 		SyscallConn() (syscall.RawConn, error)
@@ -190,7 +183,8 @@ func Restore(cfg Config, file string) (*Agent, net.Listener, error) {
 	if len(cfg.Claude) == 0 {
 		cfg.Claude = []string{"claude"}
 	}
-	a := &Agent{cfg: cfg, sessions: map[string]*session{}, tmpPlugin: st.Plugin}
+	a := &Agent{cfg: cfg, sessions: map[string]*session{}, tmpPlugin: st.Plugin, binTmp: st.BinTmp}
+	a.pruneBinaries()
 	if cfg.LogDir != "" {
 		if err := os.MkdirAll(cfg.LogDir, 0o700); err != nil {
 			a.cfg.LogDir = ""

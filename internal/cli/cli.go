@@ -52,9 +52,11 @@ does --orphan-timeout (default 30m with stdio) with no hub.
 "upgrade" asks the running hub to start the binary of its --upgrade-from
 (default: its own path, for a build in place) with its own options; the new
 hub takes over. "hub --check" only checks the options. "upgrade --agent"
-asks an agent to execute the new binary at its own path, with its sessions.
-An agent keeps its session logs in --state-dir (default: claude-hub in the
-user cache directory), and shows them again, exited, after a restart.
+makes an agent become the hub's build in place, with its sessions: the hub
+sends its binary if the agent does not have it.
+An agent keeps its session logs, and the binaries that the hub sends, in
+--state-dir (default: claude-hub in the user cache directory), and shows
+the logs again, exited, after a restart.
 `
 
 // Main runs the command line and returns the exit code.
@@ -491,7 +493,7 @@ func runAgent(ctx context.Context, args []string) error {
 	claude := fs.String("claude", "claude", "command that runs claude, split on spaces (may be a sandbox wrapper)")
 	pluginDir := fs.String("plugin-dir", "", "where to write the plugin that claude loads (default: a temporary directory)")
 	orphan := fs.Duration("orphan-timeout", 0, "exit after this long with no hub connection; 0: never (default: 30m with --hub stdio, else never)")
-	stateDir := fs.String("state-dir", "", "directory of the session logs and, with --hub stdio, of the daemon's socket (default: claude-hub in the user cache directory)")
+	stateDir := fs.String("state-dir", "", "directory of the session logs, of the binaries of an upgrade and, with --hub stdio, of the daemon's socket (default: claude-hub in the user cache directory)")
 	daemon := fs.Bool("daemon", false, "internal: be the daemon of --hub stdio")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -509,6 +511,9 @@ func runAgent(ctx context.Context, args []string) error {
 	}
 	if dir != "" && !strings.ContainsAny(cfg.Name, "/\x00") {
 		cfg.LogDir = filepath.Join(dir, "logs", cfg.Name)
+	}
+	if dir != "" {
+		cfg.BinDir = filepath.Join(dir, "bin")
 	}
 	// After an upgrade in place, this process continues the sessions of
 	// the previous image. Claude must not get the variable.

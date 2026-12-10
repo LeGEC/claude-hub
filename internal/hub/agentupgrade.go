@@ -3,8 +3,12 @@ package hub
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"runtime"
 	"time"
 
+	"claude-hub/internal/build"
 	"claude-hub/internal/wire"
 )
 
@@ -12,11 +16,14 @@ import (
 // connect again.
 var agentUpgradeTimeout = 60 * time.Second
 
-// UpgradeAgent tells the agent to execute a new binary in place, with its
-// sessions, and waits until it is connected again. For an agent in a vk
-// microVM, the binary is this hub's, which the hub installs in the VM; for
-// the others, it is the file at the agent's own path. It returns the
-// agent's new build. See "Agent upgrade" in design/SPEC.md.
+// blobSize is the size of the parts of a binary that the hub sends.
+const blobSize = 1 << 20
+
+// UpgradeAgent tells the agent to become the build of this hub, in place,
+// with its sessions, and waits until it is connected again. The agent uses
+// a local file with the hash of the hub's binary, or asks for the binary
+// (see sendBinary). It returns the agent's build. See "Agent upgrade" in
+// design/SPEC.md.
 func (h *Hub) UpgradeAgent(name string) (string, error) {
 	h.mu.Lock()
 	a := h.agents[name]
@@ -27,25 +34,20 @@ func (h *Hub) UpgradeAgent(name string) (string, error) {
 	if err := a.needVersion(3); err != nil {
 		return "", err
 	}
-	path := ""
-	if a.launched {
-		h.fileMu.Lock()
-		list := h.launchedList()
-		h.fileMu.Unlock()
-		for _, l := range list {
-			if l.Name == name && l.VK != nil {
-				var err error
-				if path, err = h.vkInstall(*l.VK); err != nil {
-					return "", err
-				}
-			}
-		}
+	if a.os != runtime.GOOS || a.arch != runtime.GOARCH {
+		return "", conflictError(fmt.Sprintf("agent %q runs on %s/%s: the hub has only its own binary, for %s/%s",
+			name, a.os, a.arch, runtime.GOOS, runtime.GOARCH))
+	}
+	sum, err := build.Sum()
+	if err != nil {
+		return "", err
 	}
 	select { // an answer to an earlier request
 	case <-a.errs:
 	default:
 	}
-	if err := a.conn.Send(wire.Frame{Type: wire.Upgrade, Path: path}); err != nil {
+	a.asked.Store(true)
+	if err := a.conn.Send(wire.Frame{Type: wire.Upgrade, Build: sum}); err != nil {
 		return "", err
 	}
 	restarted := false
@@ -60,6 +62,9 @@ func (h *Hub) UpgradeAgent(name string) (string, error) {
 		h.mu.Unlock()
 		switch {
 		case cur != nil && cur != a:
+			if cur.build != build.Short(sum) {
+				return "", fmt.Errorf("agent %q is connected again with build %s, not %s", name, cur.build, build.Short(sum))
+			}
 			return cur.build, nil
 		case cur == nil && a.launched && !restarted:
 			// Its attach process ended with the connection.
@@ -69,6 +74,51 @@ func (h *Hub) UpgradeAgent(name string) (string, error) {
 			return "", fmt.Errorf("agent %q did not connect again after the upgrade", name)
 		}
 	}
+}
+
+// sendBinary answers the agent's need frame: it sends the binary of this
+// hub in blob frames, if that is the build that the hub asked the agent to
+// become. It does not block the reader of the agent's frames.
+func (h *Hub) sendBinary(a *agentConn, want string) {
+	sum, err := build.Sum()
+	if err != nil || want != sum || !a.asked.Load() || !a.sending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.sending.Store(false)
+		err := func() error {
+			f, err := build.Open()
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			st, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			buf := make([]byte, blobSize)
+			for left := st.Size(); ; {
+				n, err := io.ReadFull(f, buf[:min(int64(blobSize), left)])
+				if err != nil {
+					return err
+				}
+				left -= int64(n)
+				if err := a.conn.Send(wire.Frame{Type: wire.Blob, Build: sum, Bytes: buf[:n], Last: left == 0}); err != nil {
+					return err
+				}
+				if left == 0 {
+					log.Printf("agent %q: sent the binary of build %s (%d bytes)", a.name, build.Short(sum), st.Size())
+					return nil
+				}
+			}
+		}()
+		if err != nil {
+			select {
+			case a.errs <- "the hub could not send its binary: " + err.Error():
+			default:
+			}
+		}
+	}()
 }
 
 // moveStopTimeout is how long MoveSession waits for the end of claude.

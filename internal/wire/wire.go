@@ -21,7 +21,9 @@ const (
 	// Version 2.
 	Shutdown = "shutdown" // hub -> agent: kill the Claude processes and exit
 	// Version 3. Error is then also agent -> hub: the upgrade was not done.
-	Upgrade = "upgrade" // hub -> agent: execute the binary at Path in place
+	Upgrade = "upgrade" // hub -> agent: become the binary of hash Build, in place
+	Need    = "need"    // agent -> hub: send the binary of hash Build
+	Blob    = "blob"    // hub -> agent: a part of that binary
 )
 
 // Version is the protocol version of this build: see "Versions" in
@@ -43,7 +45,9 @@ type Frame struct {
 	Token          string          `json:"token,omitempty"`
 	Host           string          `json:"host,omitempty"`
 	Version        int             `json:"version,omitempty"` // hello
-	Build          string          `json:"build,omitempty"`   // hello: hash of the agent's binary
+	Build          string          `json:"build,omitempty"`   // hello: short hash of the agent's binary; upgrade, need, blob: the SHA-256 of the new one
+	OS             string          `json:"os,omitempty"`      // hello: the platform of the agent
+	Arch           string          `json:"arch,omitempty"`    // hello
 	Session        string          `json:"session,omitempty"`
 	Seq            int             `json:"seq,omitempty"`
 	Src            string          `json:"src,omitempty"`
@@ -52,8 +56,9 @@ type Frame struct {
 	PermissionMode string          `json:"permission_mode,omitempty"`
 	Resume         string          `json:"resume,omitempty"`
 	Claude         string          `json:"claude,omitempty"` // hello: the agent's default; start: the command for this session
-	Path           string          `json:"path,omitempty"`   // upgrade: the new binary; empty: the agent's own path
 	Data           json.RawMessage `json:"data,omitempty"`
+	Bytes          []byte          `json:"bytes,omitempty"` // blob: the next part of the binary
+	Last           bool            `json:"last,omitempty"`  // blob: the final part
 	Error          string          `json:"error,omitempty"`
 }
 

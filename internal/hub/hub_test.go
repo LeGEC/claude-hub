@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -218,6 +219,56 @@ func TestWelcomeIsFirstFrame(t *testing.T) {
 		}
 		c.Close()
 		ln.Close()
+	}
+}
+
+// AC28: the hub has only its own binary: it does not upgrade an agent of
+// another platform, nor (version) an agent that does not know the frame.
+func TestUpgradeAgentRefusals(t *testing.T) {
+	h := New(Config{Token: "tok"})
+	connect := func(name string, hello wire.Frame) *wire.Conn {
+		ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			if b, err := ln.Accept(); err == nil {
+				_ = h.serveAgent(wire.NewConn(b, b, b), "", false, nil)
+			}
+		}()
+		c, err := net.Dial("unix", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		conn := wire.NewConn(c, c, c)
+		hello.Type, hello.Agent, hello.Token = wire.Hello, name, "tok"
+		_ = conn.Send(hello)
+		if f, err := conn.Recv(); err != nil || f.Type != wire.Welcome {
+			t.Fatalf("welcome: %+v, %v", f, err)
+		}
+		return conn
+	}
+	connect("other", wire.Frame{Version: 3, OS: "plan9", Arch: "mips"})
+	connect("old", wire.Frame{Version: 2, OS: runtime.GOOS, Arch: runtime.GOARCH})
+	for len(h.Agents()) < 2 {
+		runtime.Gosched()
+	}
+	var conflict conflictError
+	if _, err := h.UpgradeAgent("other"); !errors.As(err, &conflict) || !strings.Contains(err.Error(), "plan9/mips") {
+		t.Errorf("upgrade of an agent of another platform: %v", err)
+	}
+	if _, err := h.UpgradeAgent("old"); !errors.Is(err, errTooOld) {
+		t.Errorf("upgrade of a version 2 agent: %v", err)
+	}
+	if _, err := h.UpgradeAgent("nobody"); !errors.Is(err, errNotFound) {
+		t.Errorf("upgrade of an unknown agent: %v", err)
+	}
+	for _, a := range h.Agents() {
+		if a.Name == "other" && (a.OS != "plan9" || a.Arch != "mips") {
+			t.Errorf("agent info: %+v", a)
+		}
 	}
 }
 

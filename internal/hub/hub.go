@@ -65,6 +65,9 @@ type agentConn struct {
 	launched   bool   // the hub started it
 	conn       *wire.Conn
 	errs       chan string // the agent's answers to an upgrade that it refused
+	os, arch   string      // the platform of the agent, from hello
+	asked      atomic.Bool // the hub asked it to upgrade
+	sending    atomic.Bool // the hub sends it a binary
 }
 
 // Entry is one item of a session log. The agent numbers the entries.
@@ -231,7 +234,8 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 		name = hello.Host
 	}
 	a := &agentConn{name: name, host: hello.Host, claude: hello.Claude, conn: conn,
-		version: max(hello.Version, 1), build: hello.Build, launched: launched, errs: make(chan string, 1)}
+		version: max(hello.Version, 1), build: hello.Build, launched: launched, errs: make(chan string, 1),
+		os: hello.OS, arch: hello.Arch}
 	if launched {
 		h.mu.Lock()
 		_, used := h.agents[name]
@@ -286,6 +290,8 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 				s.apply(Entry{Seq: f.Seq, Src: f.Src, Data: f.Data})
 			}
 			h.mu.Unlock()
+		case wire.Need:
+			h.sendBinary(a, f.Build)
 		case wire.Error:
 			select {
 			case a.errs <- f.Error:
@@ -556,6 +562,8 @@ type AgentInfo struct {
 	Version  int    `json:"version"`  // protocol version
 	Build    string `json:"build"`    // hash of the agent's binary
 	Launched bool   `json:"launched"` // the hub started it
+	OS       string `json:"os"`       // the platform of the agent, if it sent one
+	Arch     string `json:"arch"`
 }
 
 // Agents lists the connected agents, sorted by name.
@@ -571,7 +579,7 @@ func (h *Hub) Agents() []AgentInfo {
 			}
 		}
 		out = append(out, AgentInfo{Name: a.name, Host: a.host, Claude: a.claude, Sessions: n,
-			Version: a.version, Build: a.build, Launched: a.launched})
+			Version: a.version, Build: a.build, Launched: a.launched, OS: a.os, Arch: a.arch})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out

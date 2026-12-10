@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -116,15 +115,9 @@ func (h *Hub) vkInstall(o VKOptions) (string, error) {
 	}
 	// The file that runs, which has that hash: after a build in place,
 	// the binary's path holds the next build.
-	self, err := os.Open("/proc/self/exe")
+	self, err := build.Open()
 	if err != nil {
-		exe, eerr := os.Executable()
-		if eerr != nil {
-			return "", eerr
-		}
-		if self, err = os.Open(exe); err != nil {
-			return "", err
-		}
+		return "", err
 	}
 	defer self.Close()
 	ictx, cancelInstall := context.WithTimeout(h.cfg.Context, vkTimeout)

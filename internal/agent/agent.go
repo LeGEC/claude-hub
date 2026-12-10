@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,9 @@ type Config struct {
 	// LogDir is where the agent keeps a file per session log, and finds
 	// the logs of a previous agent process. Empty: memory only.
 	LogDir string
+	// BinDir is where the agent keeps the binaries that the hub sends for
+	// an upgrade. Empty, or not writable: a temporary directory.
+	BinDir string
 }
 
 // pluginFS is the Claude Code plugin that each session loads.
@@ -123,6 +127,8 @@ type Agent struct {
 	expire    func()      // ends Run or Listen; nil before they start
 	orphan    *time.Timer // runs expire; nil while a hub is connected
 	upgradeTo string      // the binary of the upgrade that Serve returned for
+	incoming  *incoming   // a binary that the hub is sending
+	binTmp    string      // temporary binary directory, if one was made
 	parking   bool        // the readers of claude's output stop for an upgrade
 }
 
@@ -266,7 +272,8 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 	host, _ := os.Hostname()
 	hash, _ := build.Hash()
 	if err := conn.Send(wire.Frame{Type: wire.Hello, Agent: a.cfg.Name, Token: a.cfg.Token, Host: host,
-		Claude: strings.Join(a.cfg.Claude, " "), Version: wire.Version, Build: hash}); err != nil {
+		Claude: strings.Join(a.cfg.Claude, " "), Version: wire.Version, Build: hash,
+		OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
 		return err
 	}
 	f, err := conn.Recv()
@@ -300,6 +307,7 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 			a.conn = nil
 			a.armLocked()
 		}
+		a.dropIncomingLocked() // a transfer ends with its connection
 		a.mu.Unlock()
 	}()
 
@@ -323,20 +331,56 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 			}
 			a.mu.Unlock()
 		case wire.Upgrade:
-			path, err := upgradeTarget(f.Path)
-			if err != nil {
-				_ = conn.Send(wire.Frame{Type: wire.Error, Error: err.Error()})
+			// The hub names the build. A local file with that hash needs
+			// no transfer; else the hub sends the binary.
+			if !sumRE.MatchString(f.Build) {
+				refuse(conn, fmt.Errorf("upgrade refused: %q is not a SHA-256", f.Build))
 				continue
 			}
-			a.mu.Lock()
-			a.upgradeTo = path
-			a.mu.Unlock()
-			return errUpgrade
+			if path := a.findBinary(f.Build); path != "" {
+				if a.upgradeWith(conn, path) {
+					return errUpgrade
+				}
+				continue
+			}
+			if err := a.beginReceive(f.Build); err != nil {
+				refuse(conn, fmt.Errorf("upgrade refused: %w", err))
+				continue
+			}
+			_ = conn.Send(wire.Frame{Type: wire.Need, Build: f.Build})
+		case wire.Blob:
+			path, err := a.receive(f)
+			if err != nil {
+				refuse(conn, err)
+				continue
+			}
+			if path != "" && a.upgradeWith(conn, path) {
+				return errUpgrade
+			}
 		case wire.Shutdown:
 			a.Close() // while connected: the hub gets the exit entries
 			return errShutdown
 		}
 	}
+}
+
+// refuse tells the hub that the upgrade is not done.
+func refuse(conn *wire.Conn, err error) {
+	log.Print(err)
+	_ = conn.Send(wire.Frame{Type: wire.Error, Error: err.Error()})
+}
+
+// upgradeWith checks the binary at path and makes it the target of the
+// upgrade. It reports whether Serve must return for the upgrade.
+func (a *Agent) upgradeWith(conn *wire.Conn, path string) bool {
+	if err := checkBinary(path); err != nil {
+		refuse(conn, err)
+		return false
+	}
+	a.mu.Lock()
+	a.upgradeTo = path
+	a.mu.Unlock()
+	return true
 }
 
 // Close kills the Claude processes and waits for them.
@@ -347,12 +391,14 @@ func (a *Agent) Close() {
 			_ = s.proc.Kill()
 		}
 	}
-	tmp := a.tmpPlugin
-	a.tmpPlugin = ""
+	tmp, bin := a.tmpPlugin, a.binTmp
+	a.tmpPlugin, a.binTmp = "", ""
 	a.mu.Unlock()
 	a.wg.Wait()
-	if tmp != "" {
-		_ = os.RemoveAll(tmp)
+	for _, dir := range []string{tmp, bin} {
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+		}
 	}
 }
 

@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,18 +58,35 @@ func readPID(t *testing.T, file string) int {
 	return pid
 }
 
-// AC27: an agent executes the new binary at its path in place: same
-// process, same claude, new build, and the log continues.
-// AC28: a file that does not run is refused, and the session continues.
+// hubBuild returns the build of the hub of the test: the test binary.
+func hubBuild(t *testing.T) (sum string) {
+	t.Helper()
+	sum, err := build.SumFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sum
+}
+
+// sentBinaries lists the binaries that a hub sent to the agent of dir.
+func sentBinaries(dir string) []string {
+	files, _ := filepath.Glob(filepath.Join(dir, "bin", "claude-hub-*"))
+	return files
+}
+
+// AC27: an agent of another build becomes the hub's build in place: same
+// process, same claude, and the log continues.
+// AC28: the hub sends its binary when the agent does not have it.
 func TestAgentUpgradeInPlace(t *testing.T) {
 	e := newEnv(t)
 	dir, _ := stateDir(t, "box")
 	bin := filepath.Join(dir, "claude-hub")
-	first := copyBinary(t, bin, "")
+	old := copyBinary(t, bin, "\nan older build\n")
+	want := hubBuild(t)
 	pidFile := filepath.Join(dir, "claude.pid")
 	agent := e.startAgentBinary(bin, dir, "box", "unix:"+e.sock, "FAKE_CLAUDE_PID="+pidFile)
-	if got := e.agentBuild("box"); got != first {
-		t.Fatalf("build of the agent: %s, want %s", got, first)
+	if got := e.agentBuild("box"); got != old || old == build.Short(want) {
+		t.Fatalf("build of the agent: %s, want %s (the hub has %s)", got, old, build.Short(want))
 	}
 	id := e.startSession("box")
 	s := e.events(id)
@@ -80,37 +96,23 @@ func TestAgentUpgradeInPlace(t *testing.T) {
 	s.waitFor(`"type":"result"`)
 	claudePID := readPID(t, pidFile)
 
-	// AC28 first: the file at the agent's path does not run.
-	good, _ := os.ReadFile(bin)
-	if err := os.WriteFile(bin+".bad", []byte("#!/bin/sh\necho not a claude-hub >&2\nexit 3\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(bin+".bad", bin); err != nil {
-		t.Fatal(err)
-	}
-	resp := e.request("POST", "/api/agents/box/upgrade", nil)
-	var b bytes.Buffer
-	_, _ = b.ReadFrom(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 502 || !strings.Contains(b.String(), "not a claude-hub") {
-		t.Fatalf("upgrade to a broken file: %d %q", resp.StatusCode, b.String())
-	}
-	e.send(id, "still the old build")
-	s.waitFor("echo: still the old build")
-	s.waitFor(`"type":"result"`)
-
-	// AC27: a new build at the same path.
-	if err := os.WriteFile(bin+".good", good, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Rename(bin+".good", bin)
-	next := copyBinary(t, bin, "\nnext build\n")
+	// The file at the agent's path is the old build: the hub sends its own.
 	t.Setenv("CLAUDE_HUB_TOKEN", e.token)
 	if code := cli.Main([]string{"upgrade", "--hub", e.srv.URL, "--agent", "box"}); code != 0 {
 		t.Fatalf("claude-hub upgrade --agent: exit code %d", code)
 	}
-	if got := e.agentBuild("box"); got != next || next == first {
-		t.Fatalf("build of the agent after the upgrade: %s, want %s (first: %s)", got, next, first)
+	if got := e.agentBuild("box"); got != build.Short(want) {
+		t.Fatalf("build of the agent after the upgrade: %s, want the hub's, %s", got, build.Short(want))
+	}
+	sent := sentBinaries(dir)
+	if len(sent) != 1 || filepath.Base(sent[0]) != "claude-hub-"+build.Short(want) {
+		t.Fatalf("binaries that the hub sent: %v", sent)
+	}
+	if got, _ := build.SumFile(sent[0]); got != want {
+		t.Errorf("the binary that the hub sent has hash %s, want %s", got, want)
+	}
+	if st, err := os.Stat(sent[0]); err != nil || st.Mode().Perm() != 0o755 {
+		t.Errorf("mode of the binary that the hub sent: %v, %v", st, err)
 	}
 	if err := agent.Process.Signal(syscall.Signal(0)); err != nil {
 		t.Fatalf("the agent process ended: %v", err)
@@ -122,22 +124,50 @@ func TestAgentUpgradeInPlace(t *testing.T) {
 	e.send(id, "after")
 	s.waitFor("echo: after")
 	last := s.waitFor(`"type":"result"`)
-	// init; then three times: user, assistant, result.
-	if last.Seq != 10 {
-		t.Errorf("last seq = %d, want 10 (lost or doubled entries)", last.Seq)
+	// init; then twice: user, assistant, result.
+	if last.Seq != 7 {
+		t.Errorf("last seq = %d, want 7 (lost or doubled entries)", last.Seq)
 	}
 
-	// A second upgrade: the restored pipes still take a read deadline.
-	again := copyBinary(t, bin, "\nthird build\n")
+	// A second upgrade: the agent has the binary, and the restored pipes
+	// still take a read deadline.
 	e.call("POST", "/api/agents/box/upgrade", nil, nil)
-	if got := e.agentBuild("box"); got != again {
-		t.Fatalf("build after the second upgrade: %s, want %s", got, again)
-	}
 	e.send(id, "twice")
 	s.waitFor("echo: twice")
 	if got := readPID(t, pidFile); got != claudePID {
 		t.Errorf("claude was started again: pid %d, was %d", got, claudePID)
 	}
+	if got := sentBinaries(dir); len(got) != 1 {
+		t.Errorf("binaries after the second upgrade: %v", got)
+	}
+}
+
+// AC28: an agent whose own path holds the hub's build (a build in place)
+// takes that file: nothing is sent.
+func TestAgentUpgradeFromOwnPath(t *testing.T) {
+	e := newEnv(t)
+	dir, _ := stateDir(t, "box")
+	bin := filepath.Join(dir, "claude-hub")
+	copyBinary(t, bin, "\nan older build\n")
+	e.startAgentBinary(bin, dir, "box", "unix:"+e.sock)
+	id := e.startSession("box")
+	s := e.events(id)
+	s.waitFor(`"subtype":"init"`)
+
+	want := hubBuild(t)
+	if got := copyBinary(t, bin, ""); got != build.Short(want) { // the build in place
+		t.Fatalf("copy of the test binary: build %s, want %s", got, build.Short(want))
+	}
+	var r struct{ Build string }
+	e.call("POST", "/api/agents/box/upgrade", nil, &r)
+	if r.Build != build.Short(want) || e.agentBuild("box") != r.Build {
+		t.Fatalf("build after the upgrade: %s (agent: %s), want %s", r.Build, e.agentBuild("box"), build.Short(want))
+	}
+	if sent := sentBinaries(dir); len(sent) != 0 {
+		t.Errorf("the hub sent a binary that the agent had: %v", sent)
+	}
+	e.send(id, "after")
+	s.waitFor("echo: after")
 }
 
 // AC27: a detached agent upgrades in place: the daemon keeps its process
@@ -147,7 +177,8 @@ func TestDetachedAgentUpgrade(t *testing.T) {
 	dir, sock := stateDir(t, "box")
 	t.Cleanup(func() { stopDaemon(sock) })
 	bin := filepath.Join(dir, "claude-hub")
-	first := copyBinary(t, bin, "")
+	old := copyBinary(t, bin, "\nan older build\n")
+	want := build.Short(hubBuild(t))
 	script := filepath.Join(dir, "launch.sh")
 	text := fmt.Sprintf("#!/bin/sh\n%s=cli exec %s %s --claude '%s'\n", roleEnv, bin,
 		strings.Join(detachedArgs(dir, "box"), " "), strings.Join(fakeClaudeCmd(), " "))
@@ -157,19 +188,21 @@ func TestDetachedAgentUpgrade(t *testing.T) {
 	a := startHub(t, hubDir, "tok", "--http", "127.0.0.1:0", "--launch", "box="+script)
 	e := &env{t: t, token: "tok", base: a.waitServing()}
 	e.waitAgent("box")
+	if got := e.agentBuild("box"); got != old || old == want {
+		t.Fatalf("build of the agent: %s, want %s (the hub has %s)", got, old, want)
+	}
 	id := e.startSession("box")
 	s := e.events(id)
 	s.waitFor(`"subtype":"init"`)
 	e.send(id, "before")
 	s.waitFor("echo: before")
 
-	next := copyBinary(t, bin, "\nnext build\n")
 	t.Setenv("XDG_RUNTIME_DIR", hubDir)
 	if code := cli.Main([]string{"upgrade", "--agent", "box"}); code != 0 {
 		t.Fatalf("claude-hub upgrade --agent: exit code %d", code)
 	}
-	if got := e.agentBuild("box"); got != next || next == first {
-		t.Fatalf("build of the agent after the upgrade: %s, want %s", got, next)
+	if got := e.agentBuild("box"); got != want {
+		t.Fatalf("build of the agent after the upgrade: %s, want %s", got, want)
 	}
 	logText, _ := os.ReadFile(filepath.Join(dir, "agent-box.log"))
 	if strings.Count(string(logText), "listening on") != 2 || !strings.Contains(string(logText), "continues 1 session(s), 1 with a running claude") {
