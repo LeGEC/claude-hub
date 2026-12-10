@@ -55,6 +55,9 @@ func (h *Hub) Handler() http.Handler {
 		}
 		writeErr(w, h.AnswerPermission(r.PathValue("id"), r.PathValue("req"), body.Allow, body.Message))
 	})
+	mux.HandleFunc("POST /api/sessions/{id}/interrupt", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, h.Interrupt(r.PathValue("id")))
+	})
 	mux.HandleFunc("POST /api/sessions/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.StopSession(r.PathValue("id")))
 	})
@@ -152,6 +155,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, errNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, errNotConnected):
+		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	}

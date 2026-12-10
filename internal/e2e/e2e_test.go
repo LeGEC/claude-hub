@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -41,10 +42,6 @@ func fakeClaude() int {
 	if p := os.Getenv("FAKE_CLAUDE_ARGS"); p != "" {
 		_ = os.WriteFile(p, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
 	}
-	replay := false
-	for _, a := range os.Args[1:] {
-		replay = replay || a == "--replay-user-messages"
-	}
 	out := json.NewEncoder(os.Stdout)
 	cwd, _ := os.Getwd()
 	_ = out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-sess", "cwd": cwd})
@@ -61,12 +58,13 @@ func fakeClaude() int {
 				Content string `json:"content"`
 			} `json:"message"`
 		}
+		if strings.Contains(in.Text(), `"subtype":"interrupt"`) {
+			say("interrupted")
+			continue
+		}
 		if json.Unmarshal(in.Bytes(), &msg) != nil || msg.Type != "user" {
 			say("unexpected input: " + in.Text())
 			continue
-		}
-		if replay {
-			_, _ = os.Stdout.Write(append(append([]byte{}, in.Bytes()...), '\n'))
 		}
 		text := msg.Message.Content
 		switch {
@@ -75,6 +73,8 @@ func fakeClaude() int {
 			say("after garbage")
 		case text == "sleep":
 			select {}
+		case text == "wait": // the turn stays open until the next input (an interrupt)
+			continue
 		case strings.HasPrefix(text, "tool:"):
 			_ = out.Encode(map[string]any{"type": "control_request", "request_id": "req-1", "request": map[string]any{
 				"subtype": "can_use_tool", "tool_name": "Bash", "input": map[string]any{"command": text[5:]}}})
@@ -124,6 +124,7 @@ type env struct {
 	srv   *httptest.Server
 	token string
 	sock  string
+	ln    net.Listener
 }
 
 func newEnv(t *testing.T) *env {
@@ -133,28 +134,41 @@ func newEnv(t *testing.T) *env {
 	e.srv = httptest.NewServer(e.hub.Handler())
 	t.Cleanup(e.srv.Close)
 	e.sock = filepath.Join(t.TempDir(), "agents.sock")
-	ln, err := net.Listen("unix", e.sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	go e.hub.ServeAgents(ln)
+	e.listen()
 	return e
 }
 
-// runAgent runs an in-process agent connected to the hub unix socket.
-func (e *env) runAgent(name string, claude []string) {
+// listen serves the current hub on the agent socket.
+func (e *env) listen() {
 	e.t.Helper()
-	c, err := net.Dial("unix", e.sock)
+	_ = os.Remove(e.sock)
+	ln, err := net.Listen("unix", e.sock)
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	e.ln = ln
+	e.t.Cleanup(func() { ln.Close() })
+	go e.hub.ServeAgents(ln)
+}
+
+// runAgent runs an in-process agent connected to the hub unix socket.
+// It connects again when the connection closes, as the agent command does.
+func (e *env) runAgent(name string, claude []string) {
+	e.t.Helper()
+	sock := e.sock
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	e.t.Cleanup(func() { cancel(); c.Close(); <-done })
+	e.t.Cleanup(func() { cancel(); <-done })
+	a := agent.New(agent.Config{Name: name, Token: e.token, Claude: claude})
 	go func() {
 		defer close(done)
-		_ = agent.Run(ctx, wire.NewConn(c, c, c), agent.Config{Name: name, Token: e.token, Claude: claude})
+		_ = a.Run(ctx, func() (*wire.Conn, error) {
+			c, err := net.Dial("unix", sock)
+			if err != nil {
+				return nil, err
+			}
+			return wire.NewConn(c, c, c), nil
+		})
 	}()
 	e.waitAgent(name)
 }
@@ -276,6 +290,22 @@ func (s *stream) waitFor(subs ...string) entry {
 	}
 }
 
+func (e *env) waitState(id, want string) {
+	e.t.Helper()
+	var sessions []struct{ ID, State string }
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		e.call("GET", "/api/sessions", nil, &sessions)
+		for _, s := range sessions {
+			if s.ID == id && s.State == want {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e.t.Fatalf("session %s never reached state %q: %+v", id, want, sessions)
+}
+
 func (e *env) send(id, text string) {
 	e.t.Helper()
 	e.call("POST", "/api/sessions/"+id+"/messages", map[string]any{"text": text}, nil)
@@ -295,18 +325,18 @@ func TestMessageRoundTrip(t *testing.T) {
 	s.waitFor(`"type":"result"`)
 
 	args, _ := os.ReadFile(argsFile)
-	for _, want := range []string{"-p", "--permission-prompt-tool\nstdio", "--replay-user-messages", "--model\nhaiku"} {
+	for _, want := range []string{"-p", "--permission-prompt-tool\nstdio", "--model\nhaiku"} {
 		if !strings.Contains(string(args), want) {
 			t.Errorf("claude args %q lack %q", args, want)
 		}
 	}
 	var sessions []struct {
 		ID              string `json:"id"`
-		Status          string `json:"status"`
+		State           string `json:"state"`
 		ClaudeSessionID string `json:"claude_session_id"`
 	}
 	e.call("GET", "/api/sessions", nil, &sessions)
-	if len(sessions) != 1 || sessions[0].ID != id || sessions[0].ClaudeSessionID != "fake-sess" || sessions[0].Status != "running" {
+	if len(sessions) != 1 || sessions[0].ID != id || sessions[0].ClaudeSessionID != "fake-sess" || sessions[0].State != "idle" {
 		t.Errorf("sessions = %+v", sessions)
 	}
 
@@ -325,7 +355,9 @@ func TestPermissionAllowDeny(t *testing.T) {
 	e.send(id, "tool:ls -l")
 	s.waitFor(`"can_use_tool"`, "req-1")
 	e.call("POST", "/api/sessions/"+id+"/permissions/req-1", map[string]any{"allow": true}, nil)
-	s.waitFor(`"permission_answer"`)
+	if en := s.waitFor(`"control_response"`, `"allow"`); en.Src != "input" {
+		t.Errorf("answer entry src = %q", en.Src)
+	}
 	s.waitFor("allowed: ls -l")
 
 	e.send(id, "tool:rm -rf /")
@@ -352,13 +384,16 @@ func TestStop(t *testing.T) {
 	s.waitFor(`"type":"user"`, "sleep")
 	e.call("POST", "/api/sessions/"+id+"/stop", nil, nil)
 	en := s.waitFor(`"type":"exit"`)
-	if en.Src != "hub" {
+	if en.Src != "agent" {
 		t.Errorf("exit entry src = %q", en.Src)
 	}
-	var sessions []struct{ Status string }
-	e.call("GET", "/api/sessions", nil, &sessions)
-	if len(sessions) != 1 || sessions[0].Status != "exited" {
-		t.Errorf("sessions = %+v", sessions)
+	e.waitState(id, "exited")
+	for _, action := range []string{"stop", "interrupt", "messages"} {
+		resp := e.request("POST", "/api/sessions/"+id+"/"+action, map[string]any{"text": "x"})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict {
+			t.Errorf("%s on an exited session: %d, want 409", action, resp.StatusCode)
+		}
 	}
 }
 
@@ -434,17 +469,21 @@ func TestLaunchStdio(t *testing.T) {
 	s.waitFor("echo: over stdio")
 }
 
-// AC5: wrong agent token refused.
+// AC5: wrong agent token refused; the agent does not try again.
 func TestAgentBadToken(t *testing.T) {
 	e := newEnv(t)
-	c, err := net.Dial("unix", e.sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	err = agent.Run(context.Background(), wire.NewConn(c, c, c), agent.Config{Name: "evil", Token: "wrong", Claude: fakeClaudeCmd()})
-	if err == nil || !strings.Contains(err.Error(), "refused") {
-		t.Errorf("agent.Run error = %v, want refusal", err)
+	dials := 0
+	err := agent.New(agent.Config{Name: "evil", Token: "wrong", Claude: fakeClaudeCmd()}).Run(context.Background(),
+		func() (*wire.Conn, error) {
+			dials++
+			c, err := net.Dial("unix", e.sock)
+			if err != nil {
+				return nil, err
+			}
+			return wire.NewConn(c, c, c), nil
+		})
+	if !errors.Is(err, agent.ErrRefused) || dials != 1 {
+		t.Errorf("Run error = %v after %d dials, want one refusal", err, dials)
 	}
 	var agents []any
 	e.call("GET", "/api/agents", nil, &agents)
@@ -503,6 +542,96 @@ func TestHTTPAuth(t *testing.T) {
 	if ck == nil || ck.Value != e.token || !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode {
 		t.Errorf("login cookie = %+v", ck)
 	}
+}
+
+// AC8: after a hub restart the agent connects again; the new hub gets the
+// session with its complete log, and the session still works.
+func TestHubRestart(t *testing.T) {
+	old := agent.RetryDelay
+	agent.RetryDelay = 20 * time.Millisecond
+	t.Cleanup(func() { agent.RetryDelay = old })
+
+	e := newEnv(t)
+	e.runAgent("host", fakeClaudeCmd())
+	id := e.startSession("host")
+	s := e.events(id)
+	s.waitFor(`"subtype":"init"`) // so that the log order is fixed: init, then the input
+	e.send(id, "before restart")
+	s.waitFor("echo: before restart")
+	s.waitFor(`"type":"result"`)
+
+	// "Restart": a new hub, with no state, takes over the agent socket.
+	e.ln.Close()
+	e.hub.Close()
+	e.srv.CloseClientConnections() // the open SSE stream would block Close
+	e.srv.Close()
+	e.hub = hub.New(hub.Config{Token: e.token})
+	e.srv = httptest.NewServer(e.hub.Handler())
+	t.Cleanup(e.srv.Close)
+	e.listen()
+	e.waitAgent("host")
+	e.waitState(id, "idle")
+
+	s = e.events(id)
+	if en := s.waitFor(`"subtype":"init"`); en.Seq != 1 {
+		t.Errorf("first replayed entry has seq %d", en.Seq)
+	}
+	s.waitFor(`"type":"user"`, "before restart")
+	s.waitFor("echo: before restart")
+	e.send(id, "after restart")
+	s.waitFor("echo: after restart")
+}
+
+// AC8: an agent that connects again while the hub still holds its old
+// connection replaces it, and no log entry is duplicated.
+func TestAgentReconnectSameHub(t *testing.T) {
+	old := agent.RetryDelay
+	agent.RetryDelay = 20 * time.Millisecond
+	t.Cleanup(func() { agent.RetryDelay = old })
+
+	e := newEnv(t)
+	e.runAgent("host", fakeClaudeCmd())
+	id := e.startSession("host")
+	s := e.events(id)
+	s.waitFor(`"subtype":"init"`) // so that the log order is fixed: init, then the input
+	e.send(id, "one")
+	s.waitFor("echo: one")
+	s.waitFor(`"type":"result"`)
+	e.hub.Close() // drops the connection; the agent dials again
+	e.waitAgent("host")
+	e.send(id, "two")
+	s.waitFor("echo: two")
+	last := s.waitFor(`"type":"result"`)
+	if last.Seq != 7 { // init, user, assistant, result, user, assistant, result
+		t.Errorf("last seq = %d, want 7 (duplicated or lost entries)", last.Seq)
+	}
+}
+
+// AC9 + AC3: the state follows the log; interrupt ends the turn, not the session.
+func TestStatesAndInterrupt(t *testing.T) {
+	e := newEnv(t)
+	e.runAgent("host", fakeClaudeCmd())
+	id := e.startSession("host")
+	s := e.events(id)
+	s.waitFor(`"subtype":"init"`)
+	e.waitState(id, "idle")
+
+	e.send(id, "wait")
+	e.waitState(id, "working")
+	e.call("POST", "/api/sessions/"+id+"/interrupt", nil, nil)
+	if en := s.waitFor(`"subtype":"interrupt"`); en.Src != "input" {
+		t.Errorf("interrupt entry src = %q", en.Src)
+	}
+	s.waitFor("interrupted")
+	e.waitState(id, "idle")
+
+	e.send(id, "tool:ls")
+	e.waitState(id, "permission")
+	e.call("POST", "/api/sessions/"+id+"/permissions/req-1", map[string]any{"allow": true}, nil)
+	e.waitState(id, "idle")
+
+	e.call("POST", "/api/sessions/"+id+"/stop", nil, nil)
+	e.waitState(id, "exited")
 }
 
 // AC6: claude runs through a wrapper command (as a sandbox wrapper would).

@@ -39,20 +39,27 @@ type agentConn struct {
 	conn       *wire.Conn
 }
 
-// Entry is one item of a session log.
+// Entry is one item of a session log. The agent numbers the entries.
 type Entry struct {
 	Seq  int             `json:"seq"`
-	Src  string          `json:"src"` // "claude" or "hub"
+	Src  string          `json:"src"` // wire.SrcClaude, wire.SrcInput or wire.SrcAgent
 	Data json.RawMessage `json:"data"`
 }
 
+// session is the hub's copy of an agent's session. Everything but the log
+// is derived from the log (see apply).
 type session struct {
 	id, agent, cwd  string
-	status          string // running, exited
-	claudeSessionID string
 	log             []Entry
-	changed         chan struct{}              // closed and replaced on each append
+	changed         chan struct{} // closed and replaced on each append
+	claudeSessionID string
 	pending         map[string]json.RawMessage // can_use_tool request_id -> tool input
+	working         bool                       // a user message has no result yet
+	exited          bool
+}
+
+func newSession(id, agent, cwd string) *session {
+	return &session{id: id, agent: agent, cwd: cwd, changed: make(chan struct{}), pending: map[string]json.RawMessage{}}
 }
 
 // New returns an empty hub.
@@ -79,7 +86,7 @@ func (h *Hub) ServeAgents(ln net.Listener) error {
 			return err
 		}
 		go func() {
-			if err := h.serveAgent(wire.NewConn(c, c, c), "", true); err != nil {
+			if err := h.serveAgent(wire.NewConn(c, c, c), "", false); err != nil {
 				log.Printf("agent %s: %v", c.RemoteAddr(), err)
 			}
 		}()
@@ -102,7 +109,7 @@ func (h *Hub) Launch(ctx context.Context, name string, cmd []string) error {
 	if err := c.Start(); err != nil {
 		return err
 	}
-	err = h.serveAgent(wire.NewConn(stdout, stdin, stdin), name, false)
+	err = h.serveAgent(wire.NewConn(stdout, stdin, stdin), name, true)
 	_ = stdin.Close()
 	if werr := c.Wait(); err == nil {
 		err = werr
@@ -110,7 +117,18 @@ func (h *Hub) Launch(ctx context.Context, name string, cmd []string) error {
 	return err
 }
 
-func (h *Hub) serveAgent(conn *wire.Conn, name string, checkToken bool) error {
+// Close closes the agent connections.
+func (h *Hub) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, a := range h.agents {
+		_ = a.conn.Close()
+	}
+}
+
+// serveAgent serves one agent connection. A launched agent (name given) is
+// trusted without a token, and its sessions end with it.
+func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool) error {
 	defer conn.Close()
 	hello, err := conn.Recv()
 	if err != nil {
@@ -119,8 +137,8 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, checkToken bool) error {
 	if hello.Type != wire.Hello {
 		return fmt.Errorf("first frame %q, want hello", hello.Type)
 	}
-	if checkToken && !h.tokenOK(hello.Token) {
-		_ = conn.Send(wire.Frame{Type: "error", Error: "bad token"})
+	if !launched && !h.tokenOK(hello.Token) {
+		_ = conn.Send(wire.Frame{Type: wire.Error, Error: "bad token"})
 		return errors.New("bad token")
 	}
 	if name == "" {
@@ -131,15 +149,20 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, checkToken bool) error {
 	}
 	a := &agentConn{name: name, host: hello.Host, conn: conn}
 	h.mu.Lock()
-	if _, dup := h.agents[name]; dup {
-		h.mu.Unlock()
-		_ = conn.Send(wire.Frame{Type: "error", Error: "agent name already in use: " + name})
-		return fmt.Errorf("duplicate agent name %q", name)
+	if old := h.agents[name]; old != nil {
+		if launched {
+			h.mu.Unlock()
+			_ = conn.Send(wire.Frame{Type: wire.Error, Error: "agent name already in use: " + name})
+			return fmt.Errorf("duplicate agent name %q", name)
+		}
+		// The same agent connects again before its dead connection was
+		// noticed. A refusal would make it exit and kill its sessions.
+		_ = old.conn.Close()
 	}
 	h.agents[name] = a
 	h.mu.Unlock()
 	log.Printf("agent %q connected (host %q)", name, hello.Host)
-	defer h.agentGone(a)
+	defer h.agentGone(a, launched)
 
 	if err := conn.Send(wire.Frame{Type: wire.Welcome}); err != nil {
 		return err
@@ -153,38 +176,48 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, checkToken bool) error {
 			return err
 		}
 		switch f.Type {
+		case wire.Session:
+			h.mu.Lock()
+			if s := h.sessions[f.Session]; s == nil {
+				h.sessions[f.Session] = newSession(f.Session, name, f.Cwd)
+				h.order = append(h.order, f.Session)
+			} else {
+				s.agent = name
+			}
+			h.mu.Unlock()
 		case wire.Event:
-			h.claudeEvent(f.Session, f.Data)
-		case wire.Exit:
-			h.sessionExit(f.Session, f.Code, f.Error)
+			h.mu.Lock()
+			if s := h.sessions[f.Session]; s != nil && f.Seq == len(s.log)+1 { // else: already known
+				s.apply(Entry{Seq: f.Seq, Src: f.Src, Data: f.Data})
+			}
+			h.mu.Unlock()
 		}
 	}
 }
 
-func (h *Hub) agentGone(a *agentConn) {
+// agentGone forgets the agent. The sessions of a launched agent ended with it.
+func (h *Hub) agentGone(a *agentConn, launched bool) {
 	log.Printf("agent %q disconnected", a.name)
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.agents[a.name] != a { // replaced by a new connection of the same agent
+		return
+	}
 	delete(h.agents, a.name)
-	var orphans []string
-	for id, s := range h.sessions {
-		if s.agent == a.name && s.status != "exited" {
-			orphans = append(orphans, id)
+	if !launched {
+		return
+	}
+	data, _ := json.Marshal(map[string]any{"type": "exit", "code": -1, "error": "agent exited"})
+	for _, s := range h.sessions {
+		if s.agent == a.name && !s.exited {
+			s.apply(Entry{Seq: len(s.log) + 1, Src: wire.SrcAgent, Data: data})
 		}
 	}
-	h.mu.Unlock()
-	for _, id := range orphans {
-		h.sessionExit(id, -1, "agent disconnected")
-	}
 }
 
-// appendLocked adds an entry to the log and wakes the subscribers. h.mu must be held.
-func (s *session) appendLocked(src string, data json.RawMessage) {
-	s.log = append(s.log, Entry{Seq: len(s.log) + 1, Src: src, Data: data})
-	close(s.changed)
-	s.changed = make(chan struct{})
-}
-
-func (h *Hub) claudeEvent(id string, data json.RawMessage) {
+// apply adds an entry to the log, updates the derived state and wakes the
+// subscribers. h.mu must be held.
+func (s *session) apply(e Entry) {
 	var ev struct {
 		Type      string `json:"type"`
 		Subtype   string `json:"subtype"`
@@ -194,36 +227,52 @@ func (h *Hub) claudeEvent(id string, data json.RawMessage) {
 			Subtype string          `json:"subtype"`
 			Input   json.RawMessage `json:"input"`
 		} `json:"request"`
+		Response struct {
+			RequestID string `json:"request_id"`
+		} `json:"response"`
 	}
-	_ = json.Unmarshal(data, &ev)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	s := h.sessions[id]
-	if s == nil {
-		return
+	_ = json.Unmarshal(e.Data, &ev)
+	switch e.Src {
+	case wire.SrcClaude:
+		switch {
+		case ev.Type == "system" && ev.Subtype == "init":
+			s.claudeSessionID = ev.SessionID
+		case ev.Type == "control_request" && ev.Request.Subtype == "can_use_tool":
+			s.pending[ev.RequestID] = ev.Request.Input
+		case ev.Type == "control_cancel_request":
+			delete(s.pending, ev.RequestID)
+		case ev.Type == "result":
+			s.working = false
+		}
+	case wire.SrcInput:
+		switch ev.Type {
+		case "user":
+			s.working = true
+		case "control_response":
+			delete(s.pending, ev.Response.RequestID)
+		}
+	case wire.SrcAgent:
+		s.exited, s.working = true, false
+		s.pending = map[string]json.RawMessage{}
 	}
-	switch {
-	case ev.Type == "system" && ev.Subtype == "init":
-		s.claudeSessionID = ev.SessionID
-	case ev.Type == "control_request" && ev.Request.Subtype == "can_use_tool":
-		s.pending[ev.RequestID] = ev.Request.Input
-	case ev.Type == "control_cancel_request":
-		delete(s.pending, ev.RequestID)
-	}
-	s.appendLocked("claude", data)
+	s.log = append(s.log, e)
+	close(s.changed)
+	s.changed = make(chan struct{})
 }
 
-func (h *Hub) sessionExit(id string, code int, errMsg string) {
-	data, _ := json.Marshal(map[string]any{"type": "exit", "code": code, "error": errMsg})
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	s := h.sessions[id]
-	if s == nil || s.status == "exited" {
-		return
+// state is the derived state shown to the user. h.mu must be held.
+func (h *Hub) state(s *session) string {
+	switch {
+	case s.exited:
+		return "exited"
+	case h.agents[s.agent] == nil:
+		return "disconnected"
+	case len(s.pending) > 0:
+		return "permission"
+	case s.working:
+		return "working"
 	}
-	s.status = "exited"
-	s.pending = map[string]json.RawMessage{}
-	s.appendLocked("hub", data)
+	return "idle"
 }
 
 // StartOptions are the parameters of a new session.
@@ -235,7 +284,10 @@ type StartOptions struct {
 	Resume         string `json:"resume"`
 }
 
-var errNotFound = errors.New("not found")
+var (
+	errNotFound     = errors.New("not found")
+	errNotConnected = errors.New("the session has exited or its agent is not connected")
+)
 
 // StartSession asks an agent to start Claude and returns the new session id.
 func (h *Hub) StartSession(o StartOptions) (string, error) {
@@ -246,53 +298,64 @@ func (h *Hub) StartSession(o StartOptions) (string, error) {
 		h.mu.Unlock()
 		return "", fmt.Errorf("agent %q: %w", o.Agent, errNotFound)
 	}
-	h.sessions[id] = &session{id: id, agent: o.Agent, cwd: o.Cwd, status: "running",
-		changed: make(chan struct{}), pending: map[string]json.RawMessage{}}
+	h.sessions[id] = newSession(id, o.Agent, o.Cwd)
 	h.order = append(h.order, id)
 	h.mu.Unlock()
-	err := a.conn.Send(wire.Frame{Type: wire.Start, Session: id, Cwd: o.Cwd, Model: o.Model,
+	return id, a.conn.Send(wire.Frame{Type: wire.Start, Session: id, Cwd: o.Cwd, Model: o.Model,
 		PermissionMode: o.PermissionMode, Resume: o.Resume})
-	if err != nil {
-		h.sessionExit(id, -1, err.Error())
-	}
-	return id, nil
 }
 
-// sendInput writes one stream-json line to the session's Claude.
-func (h *Hub) sendInput(id string, data json.RawMessage) error {
+// liveAgent returns the connection to the agent of a session that can take input.
+func (h *Hub) liveAgent(id string) (*wire.Conn, error) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	s := h.sessions[id]
-	if s == nil || s.status == "exited" {
-		h.mu.Unlock()
-		return errNotFound
+	if s == nil {
+		return nil, errNotFound
 	}
 	a := h.agents[s.agent]
-	h.mu.Unlock()
-	if a == nil {
-		return errNotFound
+	if a == nil || s.exited {
+		return nil, errNotConnected
 	}
-	return a.conn.Send(wire.Frame{Type: wire.Input, Session: id, Data: data})
+	return a.conn, nil
+}
+
+// sendInput sends one stream-json line for the session's Claude. It appears
+// in the log when the agent has taken it.
+func (h *Hub) sendInput(id string, v any) error {
+	conn, err := h.liveAgent(id)
+	if err != nil {
+		return err
+	}
+	data, _ := json.Marshal(v)
+	return conn.Send(wire.Frame{Type: wire.Input, Session: id, Data: data})
 }
 
 // SendMessage sends a user message.
 func (h *Hub) SendMessage(id, text string) error {
-	data, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}})
-	return h.sendInput(id, data)
+	return h.sendInput(id, map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}})
+}
+
+// Interrupt stops the current turn; the session stays alive.
+func (h *Hub) Interrupt(id string) error {
+	return h.sendInput(id, map[string]any{"type": "control_request", "request_id": "hub-" + NewToken()[:8],
+		"request": map[string]any{"subtype": "interrupt"}})
 }
 
 // AnswerPermission answers a pending can_use_tool request.
 func (h *Hub) AnswerPermission(id, requestID string, allow bool, message string) error {
 	h.mu.Lock()
-	s := h.sessions[id]
 	var input json.RawMessage
 	ok := false
-	if s != nil {
+	if s := h.sessions[id]; s != nil {
+		// Removed now, not when the answer comes back in the log: a second
+		// answer to the same request must fail.
 		input, ok = s.pending[requestID]
 		delete(s.pending, requestID)
 	}
 	h.mu.Unlock()
 	if !ok {
-		return errNotFound
+		return fmt.Errorf("permission request %q: %w", requestID, errNotFound)
 	}
 	decision := map[string]any{"behavior": "allow", "updatedInput": input}
 	if !allow {
@@ -301,33 +364,17 @@ func (h *Hub) AnswerPermission(id, requestID string, allow bool, message string)
 		}
 		decision = map[string]any{"behavior": "deny", "message": message}
 	}
-	data, _ := json.Marshal(map[string]any{"type": "control_response", "response": map[string]any{
+	return h.sendInput(id, map[string]any{"type": "control_response", "response": map[string]any{
 		"subtype": "success", "request_id": requestID, "response": decision}})
-	if err := h.sendInput(id, data); err != nil {
-		return err
-	}
-	note, _ := json.Marshal(map[string]any{"type": "permission_answer", "request_id": requestID, "allow": allow, "message": message})
-	h.mu.Lock()
-	s.appendLocked("hub", note)
-	h.mu.Unlock()
-	return nil
 }
 
 // StopSession kills the session's Claude process.
 func (h *Hub) StopSession(id string) error {
-	h.mu.Lock()
-	s := h.sessions[id]
-	if s == nil {
-		h.mu.Unlock()
-		return errNotFound
+	conn, err := h.liveAgent(id)
+	if err != nil {
+		return err
 	}
-	a := h.agents[s.agent]
-	h.mu.Unlock()
-	if a == nil || s.status == "exited" {
-		h.sessionExit(id, -1, "stopped")
-		return nil
-	}
-	return a.conn.Send(wire.Frame{Type: wire.Stop, Session: id})
+	return conn.Send(wire.Frame{Type: wire.Stop, Session: id})
 }
 
 // AgentInfo describes a connected agent.
@@ -345,7 +392,7 @@ func (h *Hub) Agents() []AgentInfo {
 	for _, a := range h.agents {
 		n := 0
 		for _, s := range h.sessions {
-			if s.agent == a.name && s.status != "exited" {
+			if s.agent == a.name && !s.exited {
 				n++
 			}
 		}
@@ -360,7 +407,7 @@ type SessionInfo struct {
 	ID              string `json:"id"`
 	Agent           string `json:"agent"`
 	Cwd             string `json:"cwd"`
-	Status          string `json:"status"`
+	State           string `json:"state"` // idle, working, permission, disconnected, exited
 	ClaudeSessionID string `json:"claude_session_id"`
 	Pending         int    `json:"pending"`
 }
@@ -372,7 +419,7 @@ func (h *Hub) Sessions() []SessionInfo {
 	out := []SessionInfo{}
 	for _, id := range h.order {
 		s := h.sessions[id]
-		out = append(out, SessionInfo{ID: s.id, Agent: s.agent, Cwd: s.cwd, Status: s.status,
+		out = append(out, SessionInfo{ID: s.id, Agent: s.agent, Cwd: s.cwd, State: h.state(s),
 			ClaudeSessionID: s.claudeSessionID, Pending: len(s.pending)})
 	}
 	return out

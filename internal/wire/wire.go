@@ -12,11 +12,19 @@ import (
 const (
 	Hello   = "hello"
 	Welcome = "welcome"
+	Error   = "error"   // hub -> agent: connection refused
+	Session = "session" // agent -> hub: announces an existing session
 	Start   = "start"
 	Input   = "input"
 	Stop    = "stop"
-	Event   = "event"
-	Exit    = "exit"
+	Event   = "event" // agent -> hub: one log entry
+)
+
+// Sources of a log entry (Frame.Src).
+const (
+	SrcClaude = "claude" // a line from claude's stdout
+	SrcInput  = "input"  // a line written to claude's stdin
+	SrcAgent  = "agent"  // the exit entry, always the last one
 )
 
 // Frame is one protocol message. Fields are used depending on Type.
@@ -26,12 +34,13 @@ type Frame struct {
 	Token          string          `json:"token,omitempty"`
 	Host           string          `json:"host,omitempty"`
 	Session        string          `json:"session,omitempty"`
+	Seq            int             `json:"seq,omitempty"`
+	Src            string          `json:"src,omitempty"`
 	Cwd            string          `json:"cwd,omitempty"`
 	Model          string          `json:"model,omitempty"`
 	PermissionMode string          `json:"permission_mode,omitempty"`
 	Resume         string          `json:"resume,omitempty"`
 	Data           json.RawMessage `json:"data,omitempty"`
-	Code           int             `json:"code,omitempty"`
 	Error          string          `json:"error,omitempty"`
 }
 

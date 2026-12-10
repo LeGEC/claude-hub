@@ -15,8 +15,9 @@ import (
 	"claude-hub/internal/wire"
 )
 
-// fakeAgent connects a scripted agent to h over an in-memory pipe.
-func fakeAgent(t *testing.T, h *Hub, name string) (*wire.Conn, error) {
+// fakeAgent connects a scripted agent to h. launched selects the --launch
+// behaviour (no token, sessions end with the agent).
+func fakeAgent(t *testing.T, h *Hub, name string, launched bool) (*wire.Conn, error) {
 	t.Helper()
 	// A real socket, not net.Pipe: net.Pipe has no buffer, so a hub send
 	// would block until the test reads it.
@@ -27,7 +28,11 @@ func fakeAgent(t *testing.T, h *Hub, name string) (*wire.Conn, error) {
 	defer ln.Close()
 	go func() {
 		if b, err := ln.Accept(); err == nil {
-			_ = h.serveAgent(wire.NewConn(b, b, b), "", true)
+			launchName := ""
+			if launched {
+				launchName = name
+			}
+			_ = h.serveAgent(wire.NewConn(b, b, b), launchName, launched)
 		}
 	}()
 	a, err := net.Dial("unix", ln.Addr().String())
@@ -49,97 +54,188 @@ func fakeAgent(t *testing.T, h *Hub, name string) (*wire.Conn, error) {
 	return c, nil
 }
 
-func waitStatus(t *testing.T, h *Hub, id, want string) {
+func sessionInfo(h *Hub, id string) SessionInfo {
+	for _, s := range h.Sessions() {
+		if s.ID == id {
+			return s
+		}
+	}
+	return SessionInfo{}
+}
+
+func waitState(t *testing.T, h *Hub, id, want string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, s := range h.Sessions() {
-			if s.ID == id && s.Status == want {
-				return
-			}
+		if sessionInfo(h, id).State == want {
+			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("session %s never reached %q: %+v", id, want, h.Sessions())
 }
 
-func TestDuplicateAgentName(t *testing.T) {
+func event(c *wire.Conn, id string, seq int, src, data string) {
+	_ = c.Send(wire.Frame{Type: wire.Event, Session: id, Seq: seq, Src: src, Data: json.RawMessage(data)})
+}
+
+const (
+	initEvent = `{"type":"system","subtype":"init","session_id":"cs"}`
+	userInput = `{"type":"user","message":{"role":"user","content":"hi"}}`
+	exitEvent = `{"type":"exit","code":1,"error":""}`
+)
+
+// A reconnecting agent replaces its stale connection instead of being refused.
+func TestSameNameReplacesConnection(t *testing.T) {
 	h := New(Config{Token: "tok"})
-	if _, err := fakeAgent(t, h, "a"); err != nil {
+	first, err := fakeAgent(t, h, "a", false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fakeAgent(t, h, "a"); err == nil {
-		t.Fatal("second agent with the same name accepted")
+	if _, err := fakeAgent(t, h, "a", false); err != nil {
+		t.Fatalf("second connection refused: %v", err)
+	}
+	if _, err := first.Recv(); err == nil {
+		t.Error("the first connection is still open")
+	}
+	time.Sleep(50 * time.Millisecond) // let the first serveAgent end: it must not remove the new one
+	if n := len(h.Agents()); n != 1 {
+		t.Errorf("%d agents, want 1", n)
+	}
+	// A launched agent does not take a name that is in use.
+	if _, err := fakeAgent(t, h, "a", true); err == nil {
+		t.Error("launched agent took a name in use")
 	}
 }
 
-func TestAgentDisconnectEndsSessions(t *testing.T) {
+func TestBadToken(t *testing.T) {
+	h := New(Config{Token: "other"})
+	if _, err := fakeAgent(t, h, "a", false); err == nil {
+		t.Fatal("bad token accepted")
+	}
+	if _, err := fakeAgent(t, h, "a", true); err != nil {
+		t.Fatalf("launched agent needs no token: %v", err)
+	}
+}
+
+// A disconnected session is not exited; the agent's replay restores it
+// without duplicates, also in a hub that never saw the session.
+func TestDisconnectAndReplay(t *testing.T) {
 	h := New(Config{Token: "tok"})
-	c, err := fakeAgent(t, h, "a")
+	c, err := fakeAgent(t, h, "a", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := h.StartSession(StartOptions{Agent: "a"})
+	id, err := h.StartSession(StartOptions{Agent: "a", Cwd: "/w"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f, _ := c.Recv(); f.Type != wire.Start || f.Session != id {
+	if f, _ := c.Recv(); f.Type != wire.Start || f.Session != id || f.Cwd != "/w" {
 		t.Fatalf("frame %+v, want start", f)
 	}
+	event(c, id, 1, wire.SrcClaude, initEvent)
+	waitState(t, h, id, "idle")
 	c.Close()
-	waitStatus(t, h, id, "exited")
-	if len(h.Agents()) != 0 {
-		t.Errorf("agents = %+v", h.Agents())
+	waitState(t, h, id, "disconnected")
+	if err := h.SendMessage(id, "hi"); !errors.Is(err, errNotConnected) {
+		t.Errorf("message to a disconnected session: %v", err)
 	}
-	if err := h.SendMessage(id, "hi"); !errors.Is(err, errNotFound) {
-		t.Errorf("message to exited session: %v", err)
+
+	for _, hub := range []*Hub{h, New(Config{Token: "tok"})} { // same hub, then a "restarted" one
+		c, err = fakeAgent(t, hub, "a", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Send(wire.Frame{Type: wire.Session, Session: id, Cwd: "/w"})
+		event(c, id, 1, wire.SrcClaude, initEvent)
+		event(c, id, 2, wire.SrcInput, userInput)
+		waitState(t, hub, id, "working")
+		if s := sessionInfo(hub, id); s.Cwd != "/w" || s.ClaudeSessionID != "cs" || s.Agent != "a" {
+			t.Errorf("session after replay = %+v", s)
+		}
+		hub.mu.Lock()
+		n := len(hub.sessions[id].log)
+		hub.mu.Unlock()
+		if n != 2 {
+			t.Errorf("log has %d entries, want 2", n)
+		}
+		c.Close()
+		waitState(t, hub, id, "disconnected")
 	}
+}
+
+// The sessions of a launched agent end with it.
+func TestLaunchedAgentEndExitsSessions(t *testing.T) {
+	h := New(Config{Token: "tok"})
+	c, err := fakeAgent(t, h, "l", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := h.StartSession(StartOptions{Agent: "l"})
+	_, _ = c.Recv()
+	event(c, id, 1, wire.SrcClaude, initEvent)
+	waitState(t, h, id, "idle")
+	c.Close()
+	waitState(t, h, id, "exited")
 }
 
 func TestPendingPermissionLifecycle(t *testing.T) {
 	h := New(Config{Token: "tok"})
-	c, err := fakeAgent(t, h, "a")
+	c, err := fakeAgent(t, h, "a", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id, _ := h.StartSession(StartOptions{Agent: "a"})
 	_, _ = c.Recv() // start
-	ask := func(req string) {
-		_ = c.Send(wire.Frame{Type: wire.Event, Session: id, Data: json.RawMessage(
-			`{"type":"control_request","request_id":"` + req + `","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}`)})
-	}
-	pending := func() int {
-		for _, s := range h.Sessions() {
-			if s.ID == id {
-				return s.Pending
-			}
-		}
-		return -1
+	ask := func(seq int, req string) {
+		event(c, id, seq, wire.SrcClaude,
+			`{"type":"control_request","request_id":"`+req+`","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}`)
 	}
 	waitPending := func(n int) {
 		t.Helper()
-		for i := 0; i < 500 && pending() != n; i++ {
-			time.Sleep(10 * time.Millisecond)
+		for i := 0; i < 1000 && sessionInfo(h, id).Pending != n; i++ {
+			time.Sleep(5 * time.Millisecond)
 		}
-		if pending() != n {
-			t.Fatalf("pending = %d, want %d", pending(), n)
+		if got := sessionInfo(h, id).Pending; got != n {
+			t.Fatalf("pending = %d, want %d", got, n)
 		}
 	}
 
-	ask("r1")
+	ask(1, "r1")
 	waitPending(1)
-	_ = c.Send(wire.Frame{Type: wire.Event, Session: id, Data: json.RawMessage(`{"type":"control_cancel_request","request_id":"r1"}`)})
+	waitState(t, h, id, "permission")
+	event(c, id, 2, wire.SrcClaude, `{"type":"control_cancel_request","request_id":"r1"}`)
 	waitPending(0)
 	if err := h.AnswerPermission(id, "r1", true, ""); !errors.Is(err, errNotFound) {
 		t.Errorf("answer to cancelled request: %v", err)
 	}
 
-	ask("r2")
+	// An answer seen in the log (for example in a replay) clears the request.
+	ask(3, "r2")
 	waitPending(1)
-	_ = c.Send(wire.Frame{Type: wire.Exit, Session: id, Code: 1})
-	waitStatus(t, h, id, "exited")
-	if pending() != 0 {
-		t.Errorf("pending after exit = %d", pending())
+	event(c, id, 4, wire.SrcInput, `{"type":"control_response","response":{"subtype":"success","request_id":"r2","response":{"behavior":"allow"}}}`)
+	waitPending(0)
+
+	// The answer carries the tool input back, and cannot be given twice.
+	ask(5, "r3")
+	waitPending(1)
+	if err := h.AnswerPermission(id, "r3", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := c.Recv()
+	if f.Type != wire.Input || !bytes.Contains(f.Data, []byte(`"updatedInput":{"command":"ls"}`)) {
+		t.Errorf("answer frame = %s", f.Data)
+	}
+	if err := h.AnswerPermission(id, "r3", true, ""); !errors.Is(err, errNotFound) {
+		t.Errorf("second answer: %v", err)
+	}
+
+	ask(6, "r4")
+	waitPending(1)
+	event(c, id, 7, wire.SrcAgent, exitEvent)
+	waitState(t, h, id, "exited")
+	if got := sessionInfo(h, id).Pending; got != 0 {
+		t.Errorf("pending after exit = %d", got)
 	}
 }
 
@@ -167,6 +263,7 @@ func TestHTTPErrors(t *testing.T) {
 		{"POST", "/api/sessions/nope/messages", `{"text":"x"}`, 404},
 		{"POST", "/api/sessions/nope/permissions/r", `{"allow":true}`, 404},
 		{"POST", "/api/sessions/nope/stop", "", 404},
+		{"POST", "/api/sessions/nope/interrupt", "", 404},
 		{"DELETE", "/api/sessions", "", 405},
 	} {
 		if got := do(c.method, c.path, c.body); got != c.want {

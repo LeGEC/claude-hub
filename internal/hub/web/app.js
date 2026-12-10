@@ -43,6 +43,14 @@ async function refresh() {
   }
 }
 
+// The state changed in the log: update the side bar without waiting for the
+// next poll. One refresh covers a burst of entries (a replay).
+let refreshTimer = null;
+function refreshSoon() {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => { refreshTimer = null; refresh(); }, 150);
+}
+
 function renderAgents(agents) {
   const ul = $("#agents");
   ul.replaceChildren(...agents.map((a) => {
@@ -57,13 +65,20 @@ function renderAgents(agents) {
   if (agents.some((a) => a.name === chosen)) select.value = chosen;
 }
 
+const STATE_LABEL = {
+  idle: "waits for a message",
+  working: "working",
+  permission: "waits for a permission",
+  disconnected: "agent disconnected",
+  exited: "ended",
+};
+
 function renderSessions() {
   const ul = $("#sessions");
   ul.replaceChildren(...sessions.slice().reverse().map((s) => {
-    const li = el("li", `status-${s.status}` + (s.id === current ? " selected" : ""));
-    li.append(el("span", "", `${s.agent}: ${s.cwd || "~"}`));
-    if (s.pending > 0) li.append(el("span", "badge", String(s.pending)));
-    li.append(el("div", "muted", `${s.id} · ${s.status}`));
+    const li = el("li", `state-${s.state}` + (s.id === current ? " selected" : ""));
+    li.append(el("span", `dot ${s.state}`), el("span", "", `${s.agent}: ${s.cwd || "~"}`));
+    li.append(el("div", "muted", `${s.id} · ${STATE_LABEL[s.state] || s.state}`));
     li.onclick = () => select(s.id);
     return li;
   }));
@@ -72,11 +87,13 @@ function renderSessions() {
 
 function updateHeader() {
   const s = sessions.find((x) => x.id === current);
-  $("#session-title").textContent = s ? `${s.agent}: ${s.cwd || "~"} (${s.status})` : "No session selected";
-  const running = s && s.status === "running";
-  $("#stop").hidden = !running;
-  $("#resume").hidden = !(s && !running && s.claude_session_id);
-  for (const c of $("#composer").elements) c.disabled = !running;
+  $("#session-title").textContent = s ? `${s.agent}: ${s.cwd || "~"} (${STATE_LABEL[s.state] || s.state})` : "No session selected";
+  const live = s && s.state !== "exited" && s.state !== "disconnected";
+  $("#stop").hidden = !live;
+  $("#interrupt").hidden = !(s && (s.state === "working" || s.state === "permission"));
+  $("#resume").hidden = !(s && s.state === "exited" && s.claude_session_id);
+  for (const c of $("#composer").elements) c.disabled = !live;
+  $("#transcript").classList.toggle("working", !!s && s.state === "working");
 }
 
 // --- Transcript ---
@@ -106,10 +123,6 @@ function add(node) {
   return node;
 }
 
-function setWorking(on) {
-  $("#transcript").classList.toggle("working", on);
-}
-
 function details(summary, body) {
   const d = el("details");
   d.append(el("summary", "", summary), el("pre", "", body));
@@ -130,23 +143,18 @@ function resultText(content) {
 
 function render(entry) {
   const d = entry.data;
-  if (entry.src === "hub") return renderHub(d);
+  if (entry.src === "agent") return renderExit(d);
+  if (entry.src === "input") return renderInput(d);
   switch (d.type) {
     case "system":
       if (d.subtype === "init") add(el("div", "msg info", `Claude started · ${d.model || ""} · ${d.cwd || ""} · session ${d.session_id}`));
       break;
     case "user":
-      if (typeof d.message.content === "string") {
-        add(el("div", "msg user", d.message.content));
-        setWorking(true);
-        break;
-      }
+      if (typeof d.message.content === "string") break; // an echo of an input that is already shown
       for (const c of d.message.content) {
         if (c.type === "tool_result") {
           const box = add(el("div", "msg tool-result" + (c.is_error ? " error" : "")));
           box.append(details(c.is_error ? "Tool error" : "Tool result", resultText(c.content)));
-        } else if (c.type === "text") {
-          add(el("div", "msg user", c.text));
         }
       }
       break;
@@ -158,7 +166,7 @@ function render(entry) {
       }
       break;
     case "result": {
-      setWorking(false);
+      refreshSoon();
       const cost = typeof d.total_cost_usd === "number" ? ` · $${d.total_cost_usd.toFixed(4)}` : "";
       const dur = d.duration_ms ? ` · ${(d.duration_ms / 1000).toFixed(1)} s` : "";
       add(el("div", "msg info", `Turn ended (${d.subtype || d.stop_reason || "done"})${dur}${cost}`));
@@ -166,6 +174,9 @@ function render(entry) {
     }
     case "control_request":
       if (d.request && d.request.subtype === "can_use_tool") renderPermission(d.request_id, d.request);
+      refreshSoon();
+      break;
+    case "control_response": // claude's answer to a hub request (interrupt)
       break;
     case "control_cancel_request":
       markAnswered(d.request_id, "Cancelled");
@@ -176,15 +187,24 @@ function render(entry) {
   }
 }
 
-function renderHub(d) {
-  if (d.type === "exit") {
-    setWorking(false);
-    for (const id of permissionCards.keys()) markAnswered(id, "Session ended");
-    add(el("div", "msg info", `Session ended (code ${d.code}${d.error ? ": " + d.error : ""})`));
-    refresh();
-  } else if (d.type === "permission_answer") {
-    markAnswered(d.request_id, d.allow ? "Allowed" : `Denied${d.message ? ": " + d.message : ""}`);
+// What the hub sent to claude: user messages, permission answers, interrupts.
+function renderInput(d) {
+  if (d.type === "user") {
+    const c = d.message.content;
+    add(el("div", "msg user", typeof c === "string" ? c : resultText(c)));
+  } else if (d.type === "control_response") {
+    const r = d.response.response || {};
+    markAnswered(d.response.request_id, r.behavior === "allow" ? "Allowed" : `Denied${r.message ? ": " + r.message : ""}`);
+  } else if (d.type === "control_request" && d.request.subtype === "interrupt") {
+    add(el("div", "msg info", "Interrupted by the user"));
   }
+  refreshSoon();
+}
+
+function renderExit(d) {
+  for (const id of [...permissionCards.keys()]) markAnswered(id, "Session ended");
+  add(el("div", "msg info", `Session ended (code ${d.code}${d.error ? ": " + d.error : ""})`));
+  refreshSoon();
 }
 
 function renderPermission(requestId, req) {
@@ -253,6 +273,8 @@ $("#composer textarea").onkeydown = (ev) => {
     $("#composer").requestSubmit();
   }
 };
+
+$("#interrupt").onclick = () => api("POST", `/api/sessions/${encodeURIComponent(current)}/interrupt`).catch(report);
 
 $("#stop").onclick = () => api("POST", `/api/sessions/${encodeURIComponent(current)}/stop`).catch(report);
 

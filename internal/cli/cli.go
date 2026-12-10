@@ -150,17 +150,22 @@ func runAgent(ctx context.Context, args []string) error {
 	if cfg.Name == "" {
 		cfg.Name, _ = os.Hostname()
 	}
+	a := agent.New(cfg)
 	if *hubAddr == "stdio" {
-		// stdout carries the protocol: claude's stderr already goes to our stderr.
-		return agent.Run(ctx, wire.NewConn(os.Stdin, os.Stdout, os.Stdin), cfg)
+		// stdout carries the protocol; claude's stderr goes to our stderr.
+		// The end of the stream ends the agent: nothing can connect again.
+		defer a.Close()
+		return a.Serve(ctx, wire.NewConn(os.Stdin, os.Stdout, os.Stdin))
 	}
 	network, addr, err := splitAddr(*hubAddr)
 	if err != nil {
 		return err
 	}
-	c, err := net.Dial(network, addr)
-	if err != nil {
-		return err
-	}
-	return agent.Run(ctx, wire.NewConn(c, c, c), cfg)
+	return a.Run(ctx, func() (*wire.Conn, error) {
+		c, err := net.Dial(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return wire.NewConn(c, c, c), nil
+	})
 }
