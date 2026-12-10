@@ -267,3 +267,14 @@
   real `exec` (the unit test covers the stop and the restart of the
   readers, the e2e tests cover the `exec` between two lines).
 - Status: done.
+
+## 14. The hub names and sends the agent's binary
+
+- Goal: acceptance criteria 27–28 in their present form: an agent becomes
+  the build of its hub wherever it runs, and never another build.
+- Path: `upgrade` carries the SHA-256 of the hub's binary; the agent uses
+  a local file with that hash, or asks for the binary (`need`) and gets it
+  in `blob` frames on the same connection; `os` and `arch` in `hello`.
+  This replaces the two ways of step 13 (the file at the agent's path,
+  whatever it is, and a copy through `vk exec`).
+- Status: planned.

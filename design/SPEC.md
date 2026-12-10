@@ -115,7 +115,7 @@ frames are multiplexed by session id.
 
 | Frame `type` | Direction | Fields | Meaning |
 |---|---|---|---|
-| `hello` | agent → hub | `agent`, `token`, `host`, `claude`, `version`, `build` | First frame. `claude`: the agent's default command. `version`: the protocol version of the agent (see below). `build`: a hash of the agent's binary. |
+| `hello` | agent → hub | `agent`, `token`, `host`, `claude`, `version`, `build`, `os`, `arch` | First frame. `claude`: the agent's default command. `version`: the protocol version of the agent (see below). `build`: a hash of the agent's binary (the first 16 characters of its SHA-256). `os`, `arch`: the platform of the agent. |
 | `welcome` | hub → agent | | Token accepted. |
 | `error` | hub → agent | `error` | Connection refused (bad token, name in use). The agent exits. |
 | `session` | agent → hub | `session`, `cwd`, `model`, `permission_mode` | After `welcome`: announces a session that the agent already has. |
@@ -124,7 +124,9 @@ frames are multiplexed by session id.
 | `stop` | hub → agent | `session` | Kill the Claude process. |
 | `event` | agent → hub | `session`, `seq`, `src`, `data` | One log entry. |
 | `shutdown` | hub → agent | | Kill the Claude processes and exit. Version 2. |
-| `upgrade` | hub → agent | `path` | Become the binary at `path` (default: the agent's own path), and keep the sessions: see "Agent upgrade". Version 3. |
+| `upgrade` | hub → agent | `build` | Become the binary whose SHA-256 is `build`, and keep the sessions: see "Agent upgrade". Version 3. |
+| `need` | agent → hub | `build` | The agent does not have that binary: send it. Version 3. |
+| `blob` | hub → agent | `build`, `bytes`, `last` | The next part of the binary (base64 in JSON); `last` on the final part. Version 3. |
 | `error` | agent → hub | `error` | The agent could not do the last `upgrade`. Version 3. |
 
 After `welcome`, the agent announces each of its sessions and sends its
@@ -148,7 +150,7 @@ that the agent does not know, with an error that names both versions.
 |---|---|
 | 1 | `hello` to `event`. |
 | 2 | `version` and `build` in `hello`; `shutdown`. |
-| 3 | `upgrade`, and `error` from the agent. |
+| 3 | `os` and `arch` in `hello`; `upgrade`, `need`, `blob`, and `error` from the agent. |
 
 ### Agent
 
@@ -238,10 +240,39 @@ loss of its sessions: the agent process **executes the new binary in
 place** (`exec`). The process id does not change, so the Claude processes
 stay its children, and their pipes stay open.
 
-On an `upgrade` frame, the agent:
+**Which binary.** The hub names the build: `upgrade` carries the SHA-256
+of the hub's own binary, so an agent only ever becomes the build of its
+hub. The agent does not guess from its file system:
 
-1. Runs `PATH version` (at most 5 s). If it fails, the agent answers with
-   an `error` frame and continues.
+1. It looks for a file with that hash: the file at its own path (a build
+   in place has replaced it, for an agent that runs from the build output,
+   also through the mounts of a sandbox), then `claude-hub-BUILD` in its
+   binary directory, `DIR/bin` of the `--state-dir`. A file with that hash
+   needs no transfer.
+2. Else it answers `need`, and the hub sends its binary on the same
+   connection, in `blob` frames of 1 MiB. The agent writes them to a
+   temporary file in the binary directory, checks the SHA-256 at the last
+   one, and renames the file to `claude-hub-BUILD` (mode 0755). The other
+   frames (input, stop) pass between the parts.
+
+So the same mechanism serves an agent on the host, in a sandbox, in a
+microVM or behind `ssh`: it needs only the connection that exists. The
+hub sends its binary only for its own platform: it refuses the upgrade of
+an agent whose `os` or `arch` differs.
+
+If the binary directory cannot be written, the agent uses a private
+temporary directory. After an upgrade, the new process removes the other
+binaries of the directory, except the newest one (the previous build).
+
+A cold start still uses the configured command: the launch command, or
+the copy that the hub installs in a vk microVM. The transfer is for an
+agent that runs.
+
+**In place.** With the binary at `PATH`, the agent:
+
+1. Runs `PATH version` (at most 5 s). If it fails (for example a
+   directory that does not allow execution), the agent answers with an
+   `error` frame and continues.
 2. Closes the hub connection, and stops reading Claude's output: each
    reader ends at its next read, and keeps the bytes of an incomplete line.
 3. Writes a state file (mode 0600, in the temporary directory): for each
@@ -261,12 +292,11 @@ If `exec` fails, the agent closes the duplicates, reads Claude's output
 again and connects again.
 
 `POST /api/agents/{name}/upgrade` (`claude-hub upgrade --agent NAME`) sends
-the frame. For an agent in a vk microVM, the hub first installs its own
-binary in the VM and sends that path; for the others it sends no path: the
-agent executes the file at its own path, which a build in place has
-replaced. Then the hub waits until the agent is connected again; it
-starts a launched agent again itself (the attach process ended with the
-connection). It returns the agent's new build, or the agent's error.
+the frame, answers `need`, then waits until the agent is connected again
+with the hub's build; it starts a launched agent again itself (the attach
+process ended with the connection). It returns the agent's build, or the
+agent's error. Any refusal (a part lost, a wrong hash, a binary that does
+not run) leaves the agent and its sessions as they were.
 
 **Moving a session.** Where the upgrade in place is not possible (an agent
 of version 1 or 2), a session moves to a new agent that sees the same
@@ -518,8 +548,8 @@ be a loopback name or address (protection against DNS rebinding).
 
 | Method, path | Body | Result |
 |---|---|---|
-| `GET /api/agents` | | `[{name, host, claude, sessions, version, build, launched}]` |
-| `POST /api/agents/{name}/upgrade` | | `{build}`: the agent runs the new binary and is connected again. 409 if its version is below 3; 502 with the agent's error. |
+| `GET /api/agents` | | `[{name, host, claude, sessions, version, build, os, arch, launched}]` |
+| `POST /api/agents/{name}/upgrade` | | `{build}`: the agent runs the hub's build and is connected again. 409 if its version is below 3 or its platform is not the hub's; 502 with the agent's error. |
 | `DELETE /api/agents/{name}` | | 204: the agent got `shutdown` and is removed from the launched-agents file. 404 if it is neither connected nor in the file; 409 if its version is below 2. |
 | `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, permission_mode, pending}]` |
 | `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume, claude}` | `{id}` |
@@ -686,13 +716,16 @@ the stream-json protocol.
 26. For a takeover request with no `version`, the old hub exits after
     `done`.
 
-27. An agent whose binary was replaced executes the new one on
+27. An agent of another build becomes the hub's build on
     `claude-hub upgrade --agent`: same process id, same Claude process, the
-    hub shows the new build, the log continues with no lost and no doubled
-    entry, and the session takes a new message. The same for a detached
-    agent, whose daemon keeps its socket.
-28. An `upgrade` to a file that does not run is refused by the agent: the
-    hub returns the agent's error, and the session continues.
+    hub shows its own build for the agent, the log continues with no lost
+    and no doubled entry, and the session takes a new message. The same for
+    a detached agent, whose daemon keeps its socket.
+28. The agent takes the binary from its own path when that file is the
+    hub's build, with no transfer; else the hub sends it, and the agent
+    keeps it in its binary directory. A binary whose hash is wrong is
+    refused: the hub returns the agent's error, and the session continues.
+    The upgrade of an agent of another platform is refused by the hub.
 29. A session moves to another agent: the old one exits, and the new one
     is started with the Claude session id to resume, in the same directory.
 30. An agent that starts again with the same state directory announces the
