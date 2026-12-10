@@ -100,3 +100,7 @@
   `git checkout-index -a --prefix=/tmp/idx/`, then build and test there.
 - A hub lists an agent only after `welcome`. A test that plays the hub on
   a raw connection must do the same before it sends another frame.
+- The agent kills only the process that it started. If that process has a
+  child that holds its stdout (a wrapper, `sh -c '...; sleep 30'`), the
+  exit entry comes when the child ends. In a test, end the script with
+  `exec`.

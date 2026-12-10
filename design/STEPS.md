@@ -220,10 +220,10 @@
     `TestRollbackBeforeReady` (ends, or stays silent and is killed; the old
     hub serves the same session on the same URL, then hands over to a good
     hub), `TestRollbackInProbation`, `TestReleaseEndsOldHub`,
-    `TestSignalDuringProbation`.
   - `go test -race -count=2 ./...` passes; macOS cross-build passes.
-- Not covered: a new hub that hangs (SPEC, open questions); the launched
-  agents after a take back (same code as at startup, no test).
+    `TestRollbackRestoresLaunched` (after a take back, the hub attaches
+    again to a detached agent), `TestSignalDuringProbation`.
+- Not covered: a new hub that hangs (SPEC, open questions).
 - Status: done.
 
 ## 13. Agents of another build
@@ -253,7 +253,9 @@
     `TestMoveSession`, `TestLogsOutliveAgent` (agent killed, new hub, new
     agent: the session is `exited` with its log; a read-only state
     directory works in memory).
-  - Unit: `TestLoadLogs`, `TestWelcomeIsFirstFrame`.
+  - Unit: `TestLoadLogs`, `TestWelcomeIsFirstFrame`,
+    `TestParkKeepsIncompleteLine` (the readers stop while Claude is in the
+    middle of a line; the log gets the whole line when they start again).
   - `TestAgentReconnectSameHub`: 120 runs with no failure after the
     `welcome` fix (it failed about 1 run in 20 before).
   - `go test -race -count=2` passes; macOS cross-build passes.
@@ -261,7 +263,7 @@
     a launched detached agent, `claude-hub upgrade` (new hub pid, same
     URL, the session is there), `claude-hub upgrade --agent` (same daemon
     pid, new build), a message after each, `vk --stop`: no process left.
-- Not covered: an incomplete line of Claude's output at the moment of the
-  upgrade (the code keeps it; no test produces one); `UpgradeAgent` on a
-  real vk VM.
+- Not covered: `UpgradeAgent` on a real vk VM; an incomplete line across a
+  real `exec` (the unit test covers the stop and the restart of the
+  readers, the e2e tests cover the `exec` between two lines).
 - Status: done.

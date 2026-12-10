@@ -180,3 +180,8 @@
 - Found in the smoke test preparation: `vkInstall` copied the file at the
   binary's path under the hash of the running binary. Fixed
   (`/proc/self/exe`).
+- Consolidation: `park`/`unparkLocked` taken out of `reexec` for a unit test
+  of the incomplete line. Its first version took 30 s per run: the fake
+  claude was `sh -c '...; sleep 30'`, and the killed `sh` left a `sleep`
+  that held the pipe. Final runs: `go test -count=2 ./...` and
+  `go test -race ./...` pass, no daemon and no state file left.
