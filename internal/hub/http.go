@@ -23,6 +23,9 @@ func (h *Hub) Handler() http.Handler {
 	files := http.FileServer(http.FS(static))
 	mux.Handle("GET /", files)
 	mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Agents()) })
+	mux.HandleFunc("DELETE /api/agents/{name}", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, h.StopAgent(r.PathValue("name")))
+	})
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Sessions()) })
 	mux.HandleFunc("POST /api/sessions", func(w http.ResponseWriter, r *http.Request) {
 		var o StartOptions
@@ -192,7 +195,7 @@ func writeErr(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, errInvalid):
 		http.Error(w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, errNotConnected):
+	case errors.Is(err, errNotConnected), errors.Is(err, errTooOld):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadGateway)

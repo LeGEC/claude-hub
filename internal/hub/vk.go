@@ -3,16 +3,14 @@ package hub
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
 	"strings"
-	"sync"
 	"time"
+
+	"claude-hub/internal/build"
 )
 
 // VKOptions describe an agent to establish inside a vk microVM.
@@ -21,6 +19,8 @@ type VKOptions struct {
 	Name   string `json:"name"`   // agent name (default: VM)
 	User   string `json:"user"`   // guest user (default: the one of `vk exec`)
 	Claude string `json:"claude"` // the agent's --claude (default: claude)
+	// OrphanTimeout is the agent's --orphan-timeout (default: the hub's, else the agent's).
+	OrphanTimeout string `json:"orphan_timeout,omitempty"`
 }
 
 // vkInstall runs in the guest with the binary on stdin and its hash as $1.
@@ -36,25 +36,6 @@ echo "$p"`
 // vkTimeout limits the copy of the binary, and then the wait for the agent's hello.
 var vkTimeout = 2 * time.Minute
 
-// selfHash returns a short hash of the running binary. It names the copy in
-// the guest, so that a new build of claude-hub is copied again.
-var selfHash = sync.OnceValues(func() (string, error) {
-	path, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	sum := sha256.New()
-	if _, err := io.Copy(sum, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(sum.Sum(nil))[:16], nil
-})
-
 // vkExec returns the `vk exec` command line that runs argv in the VM.
 func vkExec(o VKOptions, argv ...string) []string {
 	cmd := []string{"vk", "exec"}
@@ -67,7 +48,8 @@ func vkExec(o VKOptions, argv ...string) []string {
 // AddVK copies this binary into a running vk microVM, starts it there as an
 // agent that speaks on the stdio of `vk exec`, and returns the agent name
 // when the agent is connected. No network path between the VM and the host
-// is necessary. As for Launch, the sessions end with the hub.
+// is necessary. As for Launch, the agent is recorded in the launched-agents
+// file. If a daemon of that name runs in the VM, the agent attaches to it.
 func (h *Hub) AddVK(o VKOptions) (string, error) {
 	if o.Name == "" {
 		o.Name = o.VM
@@ -76,15 +58,23 @@ func (h *Hub) AddVK(o VKOptions) (string, error) {
 	if o.VM == "" || strings.HasPrefix(o.VM, "-") || strings.HasPrefix(o.User, "-") {
 		return "", fmt.Errorf("%w: bad VM %q or user %q", errInvalid, o.VM, o.User)
 	}
+	if o.OrphanTimeout == "" {
+		o.OrphanTimeout = h.cfg.OrphanTimeout
+	}
+	if o.OrphanTimeout != "" {
+		if _, err := time.ParseDuration(o.OrphanTimeout); err != nil {
+			return "", fmt.Errorf("%w: orphan timeout: %v", errInvalid, err)
+		}
+	}
 	h.mu.Lock()
 	_, used := h.agents[o.Name]
 	h.mu.Unlock()
 	if used {
-		return "", fmt.Errorf("%w: agent name already in use: %s", errInvalid, o.Name)
+		return "", fmt.Errorf("%w: %w: %s", errInvalid, errNameInUse, o.Name)
 	}
 
 	// 1. Install the binary.
-	hash, err := selfHash()
+	hash, err := build.Hash()
 	if err != nil {
 		return "", err
 	}
@@ -114,11 +104,14 @@ func (h *Hub) AddVK(o VKOptions) (string, error) {
 	if o.Claude != "" {
 		argv = append(argv, "--claude", o.Claude)
 	}
+	if o.OrphanTimeout != "" {
+		argv = append(argv, "--orphan-timeout", o.OrphanTimeout)
+	}
 	ctx, cancel := context.WithCancel(h.cfg.Context)
 	ready, done := make(chan struct{}), make(chan error, 1)
 	go func() {
 		defer cancel()
-		err := h.launch(ctx, o.Name, vkExec(o, argv...), func() { close(ready) })
+		err := h.launchRecorded(ctx, Launched{Name: o.Name, VK: &o}, vkExec(o, argv...), func() { close(ready) })
 		if err != nil && ctx.Err() == nil {
 			log.Printf("vk agent %q: %v", o.Name, err)
 		}

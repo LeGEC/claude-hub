@@ -18,7 +18,14 @@ const (
 	Input   = "input"
 	Stop    = "stop"
 	Event   = "event" // agent -> hub: one log entry
+	// Version 2.
+	Shutdown = "shutdown" // hub -> agent: kill the Claude processes and exit
 )
+
+// Version is the protocol version of this build: see "Versions" in
+// design/SPEC.md. The protocol changes only by addition, and a receiver
+// ignores what it does not know. An agent that sends no version has 1.
+const Version = 2
 
 // Sources of a log entry (Frame.Src).
 const (
@@ -33,6 +40,8 @@ type Frame struct {
 	Agent          string          `json:"agent,omitempty"`
 	Token          string          `json:"token,omitempty"`
 	Host           string          `json:"host,omitempty"`
+	Version        int             `json:"version,omitempty"` // hello
+	Build          string          `json:"build,omitempty"`   // hello: hash of the agent's binary
 	Session        string          `json:"session,omitempty"`
 	Seq            int             `json:"seq,omitempty"`
 	Src            string          `json:"src,omitempty"`

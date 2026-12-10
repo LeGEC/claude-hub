@@ -48,6 +48,9 @@ func TestMain(m *testing.M) {
 // "tool:CMD" asks for a Bash permission; "ask:Q" asks the user the question Q;
 // "sleep" blocks; anything else is echoed.
 func fakeClaude() int {
+	if p := os.Getenv("FAKE_CLAUDE_PID"); p != "" {
+		_ = os.WriteFile(p, []byte(fmt.Sprint(os.Getpid())), 0o600)
+	}
 	if p := os.Getenv("FAKE_CLAUDE_ARGS"); p != "" {
 		_ = os.WriteFile(p, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
 	}
@@ -564,9 +567,12 @@ func (e *env) startAgentProcess(name, hubAddr string) {
 // AC4: the hub launches an agent and talks to it over stdio.
 func TestLaunchStdio(t *testing.T) {
 	e := newEnv(t)
-	cmd := []string{"env", roleEnv + "=cli", os.Args[0], "agent", "--hub", "stdio", "--claude", strings.Join(fakeClaudeCmd(), " ")}
+	dir, sock := stateDir(t, "launched")
+	cmd := []string{"env", roleEnv + "=cli", os.Args[0], "agent", "--hub", "stdio", "--name", "launched", "--state-dir", dir,
+		"--claude", strings.Join(fakeClaudeCmd(), " ")}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	t.Cleanup(func() { stopDaemon(sock) })
 	go func() { defer close(done); _ = e.hub.Launch(ctx, "launched", cmd) }()
 	t.Cleanup(func() { cancel(); <-done })
 	e.waitAgent("launched")
@@ -603,6 +609,10 @@ func TestVK(t *testing.T) {
 	users := filepath.Join(bin, "users")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", "") // the daemons of the "guest" use HOME/.cache
+	for _, name := range []string{"myvm", "second"} {
+		t.Cleanup(func() { stopDaemon(filepath.Join(home, ".cache", "claude-hub", "agent-"+name+".sock")) })
+	}
 	t.Setenv("FAKE_VK_USERS", users)
 	t.Setenv("XDG_RUNTIME_DIR", "")
 	e := newEnv(t)
@@ -858,7 +868,8 @@ func TestAgentInsideBwrap(t *testing.T) {
 	tmp := t.TempDir()
 	cmd := []string{"bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", tmp, tmp,
 		"--unshare-net", "--unshare-pid", "--die-with-parent",
-		"env", roleEnv + "=cli", os.Args[0], "agent", "--hub", "stdio", "--claude", strings.Join(fakeClaudeCmd(), " ")}
+		"env", roleEnv + "=cli", os.Args[0], "agent", "--hub", "stdio", "--name", "bwrap", "--state-dir", tmp,
+		"--claude", strings.Join(fakeClaudeCmd(), " ")}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = e.hub.Launch(ctx, "bwrap", cmd) }()

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -30,8 +31,11 @@ import (
 
 const usage = `usage:
   claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
+                   [--orphan-timeout D]
   claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
-  claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] VM
+                   [--orphan-timeout D] [--state-dir DIR]
+  claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] VM
+  claude-hub vk    [--hub URL] [--name NAME] --stop VM
 
 The token comes from CLAUDE_HUB_TOKEN. The hub takes the one of the hub file
 ($XDG_RUNTIME_DIR/claude-hub.json), or generates one, if it is unset.
@@ -39,6 +43,9 @@ A new hub takes over the listeners of the hub that runs on the same control
 socket (default $XDG_RUNTIME_DIR/claude-hub.ctl), if it has its token.
 "vk" asks the running hub to start an agent inside the vk microVM. Without
 --hub, it finds the hub through $XDG_RUNTIME_DIR/claude-hub.json.
+An agent with "--hub stdio" keeps its sessions in a daemon, which outlives
+the hub: the next hub attaches to it again. "vk --stop" ends it, and so
+does --orphan-timeout (default 30m with stdio) with no hub.
 `
 
 // Main runs the command line and returns the exit code.
@@ -105,13 +112,22 @@ func runHub(ctx context.Context, args []string) error {
 	fs.Var(&vks, "vk", "VM: start an agent inside this vk microVM (repeatable)")
 	fs.Var(&agentAddrs, "agents", "agent listener, unix:PATH or tcp:ADDR (repeatable)")
 	fs.Var(&launches, "launch", "NAME=COMMAND: start an agent that speaks on its stdio (repeatable)")
+	orphan := fs.String("orphan-timeout", "", "the --orphan-timeout of the agents started in vk microVMs (default: the agent's)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *orphan != "" {
+		if _, err := time.ParseDuration(*orphan); err != nil {
+			return fmt.Errorf("bad --orphan-timeout: %v", err)
+		}
+	}
+	started := append([]string{}, vks...) // the agents of the command line, by name
 	for _, l := range launches {
-		if name, command, ok := strings.Cut(l, "="); !ok || name == "" || strings.TrimSpace(command) == "" {
+		name, command, ok := strings.Cut(l, "=")
+		if !ok || name == "" || strings.TrimSpace(command) == "" {
 			return fmt.Errorf("bad --launch %q: want NAME=COMMAND", l)
 		}
+		started = append(started, name)
 	}
 	for _, a := range agentAddrs {
 		if _, _, err := splitAddr(a); err != nil {
@@ -145,7 +161,7 @@ func runHub(ctx context.Context, args []string) error {
 	}
 	defer ls.closeInherited()
 
-	h := hub.New(hub.Config{Token: token, Context: ctx})
+	h := hub.New(hub.Config{Token: token, Context: ctx, LaunchedFile: launchedFilePath(), OrphanTimeout: *orphan})
 	own := map[string]net.Listener{} // the listeners to hand over, by name
 	for _, a := range agentAddrs {
 		network, addr, err := splitAddr(a)
@@ -192,6 +208,7 @@ func runHub(ctx context.Context, args []string) error {
 			}
 		}()
 	}
+	h.RestoreLaunched(ctx, started)
 
 	// The event streams follow streams, not the request: a drain ends them.
 	streams, endStreams := context.WithCancel(ctx)
@@ -319,6 +336,15 @@ func defaultControlPath() string {
 	return filepath.Join(dir, "claude-hub.ctl")
 }
 
+// launchedFilePath is the launched-agents file, or "" without XDG_RUNTIME_DIR.
+func launchedFilePath() string {
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "claude-hub.launched.json")
+}
+
 // readHubFile returns the content of the hub file, or zero.
 func readHubFile() hubInfo {
 	var info hubInfo
@@ -345,25 +371,43 @@ func runAgent(ctx context.Context, args []string) error {
 	name := fs.String("name", "", "agent name (default: host name)")
 	claude := fs.String("claude", "claude", "command that runs claude, split on spaces (may be a sandbox wrapper)")
 	pluginDir := fs.String("plugin-dir", "", "where to write the plugin that claude loads (default: a temporary directory)")
+	orphan := fs.Duration("orphan-timeout", 0, "exit after this long with no hub connection; 0: never (default: 30m with --hub stdio, else never)")
+	stateDir := fs.String("state-dir", "", "with --hub stdio: directory of the daemon's socket and log (default: claude-hub in the user cache directory)")
+	daemon := fs.Bool("daemon", false, "internal: be the daemon of --hub stdio")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg := agent.Config{Name: *name, Token: os.Getenv("CLAUDE_HUB_TOKEN"), Claude: strings.Fields(*claude), PluginDir: *pluginDir}
+	cfg := agent.Config{Name: *name, Token: os.Getenv("CLAUDE_HUB_TOKEN"), Claude: strings.Fields(*claude),
+		PluginDir: *pluginDir, OrphanTimeout: *orphan}
 	if cfg.Name == "" {
 		cfg.Name, _ = os.Hostname()
 	}
-	a := agent.New(cfg)
 	if *hubAddr == "stdio" {
-		// stdout carries the protocol; claude's stderr goes to our stderr.
-		// The end of the stream ends the agent: nothing can connect again.
-		defer a.Close()
-		return a.Serve(ctx, wire.NewConn(os.Stdin, os.Stdout, os.Stdin))
+		orphanSet := false
+		fs.Visit(func(f *flag.Flag) { orphanSet = orphanSet || f.Name == "orphan-timeout" })
+		if !orphanSet {
+			cfg.OrphanTimeout = defaultOrphanTimeout
+		}
+		d, err := newDetached(*stateDir, cfg.Name)
+		if err != nil {
+			return err
+		}
+		if !*daemon {
+			return d.attach(ctx, args)
+		}
+		ln, err := d.listen()
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		log.Printf("agent daemon %q (pid %d): listening on %s", cfg.Name, os.Getpid(), ln.Addr())
+		return agent.New(cfg).Listen(ctx, ln)
 	}
 	network, addr, err := splitAddr(*hubAddr)
 	if err != nil {
 		return err
 	}
-	return a.Run(ctx, func() (*wire.Conn, error) {
+	return agent.New(cfg).Run(ctx, func() (*wire.Conn, error) {
 		c, err := net.Dial(network, addr)
 		if err != nil {
 			return nil, err
@@ -414,6 +458,8 @@ func runVK(ctx context.Context, args []string) error {
 	fs.StringVar(&o.Name, "name", "", "agent name (default: the VM)")
 	fs.StringVar(&o.User, "user", "", "guest user that runs the agent (default: the one of `vk exec`)")
 	fs.StringVar(&o.Claude, "claude", "", "command that runs claude in the VM (default: claude)")
+	fs.StringVar(&o.OrphanTimeout, "orphan-timeout", "", "the agent exits after this long with no hub (default: the hub's, else 30m)")
+	stop := fs.Bool("stop", false, "end the agent of the VM, and its sessions")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -421,33 +467,25 @@ func runVK(ctx context.Context, args []string) error {
 		return errors.New("vk: want exactly one VM, after the options")
 	}
 	o.VM = fs.Arg(0)
-
-	info := hubInfo{URL: *hubURL, Token: os.Getenv("CLAUDE_HUB_TOKEN")}
-	if info.URL == "" {
-		data, err := os.ReadFile(hubFilePath())
-		if err != nil {
-			return fmt.Errorf("no running hub found (%v): start one, or use --hub URL and CLAUDE_HUB_TOKEN", err)
-		}
-		if err := json.Unmarshal(data, &info); err != nil {
-			return fmt.Errorf("%s: %w", hubFilePath(), err)
-		}
-	}
-
-	body, _ := json.Marshal(o)
-	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(info.URL, "/")+"/api/vk", bytes.NewReader(body))
+	info, err := findHub(*hubURL)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+info.Token)
+	if *stop {
+		name := o.Name
+		if name == "" {
+			name = o.VM
+		}
+		if _, err := info.call(ctx, "DELETE", "/api/agents/"+url.PathEscape(name), nil); err != nil {
+			return err
+		}
+		fmt.Printf("agent %q stopped\n", name)
+		return nil
+	}
 	// The hub copies the binary into the VM and waits for the agent.
-	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	answer, err := info.call(ctx, "POST", "/api/vk", o)
 	if err != nil {
 		return err
-	}
-	defer resp.Body.Close()
-	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("hub: %s", strings.TrimSpace(string(answer)))
 	}
 	var res struct {
 		Agent string `json:"agent"`
@@ -455,4 +493,44 @@ func runVK(ctx context.Context, args []string) error {
 	_ = json.Unmarshal(answer, &res)
 	fmt.Printf("agent %q connected\n", res.Agent)
 	return nil
+}
+
+// findHub returns the hub at url with the token of CLAUDE_HUB_TOKEN, or,
+// with no url, the hub of the hub file.
+func findHub(url string) (hubInfo, error) {
+	info := hubInfo{URL: url, Token: os.Getenv("CLAUDE_HUB_TOKEN")}
+	if info.URL == "" {
+		data, err := os.ReadFile(hubFilePath())
+		if err != nil {
+			return info, fmt.Errorf("no running hub found (%v): start one, or use --hub URL and CLAUDE_HUB_TOKEN", err)
+		}
+		if err := json.Unmarshal(data, &info); err != nil {
+			return info, fmt.Errorf("%s: %w", hubFilePath(), err)
+		}
+	}
+	return info, nil
+}
+
+// call sends an API request to the hub and returns the body of the answer.
+func (info hubInfo) call(ctx context.Context, method, path string, body any) ([]byte, error) {
+	var r io.Reader
+	if body != nil {
+		data, _ := json.Marshal(body)
+		r = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(info.URL, "/")+path, r)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+info.Token)
+	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("hub: %s", strings.TrimSpace(string(answer)))
+	}
+	return answer, nil
 }

@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"claude-hub/internal/build"
 	"claude-hub/internal/wire"
 )
 
@@ -31,6 +33,9 @@ type Config struct {
 	// for the hub GUI). Claude must see this path, also through a sandbox
 	// wrapper. Default: a temporary directory, removed by Close.
 	PluginDir string
+	// OrphanTimeout ends the agent, and its sessions, when it has had no
+	// hub connection for this long. Zero: never.
+	OrphanTimeout time.Duration
 }
 
 // pluginFS is the Claude Code plugin that each session loads.
@@ -71,6 +76,9 @@ func (a *Agent) writePlugin() (string, error) {
 // ErrRefused means that the hub refused the agent (bad token, name in use).
 var ErrRefused = errors.New("hub refused the connection")
 
+// errShutdown ends Serve when the hub tells the agent to exit.
+var errShutdown = errors.New("shutdown asked by the hub")
+
 // baseArgs puts claude in headless stream-json mode with permission prompts on stdio.
 var baseArgs = []string{
 	"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -101,7 +109,9 @@ type Agent struct {
 	conn      *wire.Conn // current hub connection, or nil
 	sessions  map[string]*session
 	order     []string
-	tmpPlugin string // temporary plugin directory, if one was made
+	tmpPlugin string      // temporary plugin directory, if one was made
+	expire    func()      // ends Run or Listen; nil before they start
+	orphan    *time.Timer // runs expire; nil while a hub is connected
 }
 
 // New returns an agent with no session.
@@ -116,11 +126,16 @@ func New(cfg Config) *Agent {
 // closes, it connects again; the sessions continue. It returns when ctx ends
 // or the hub refuses the agent, and then kills the Claude processes.
 func (a *Agent) Run(ctx context.Context, dial func() (*wire.Conn, error)) error {
+	ctx, cancel := a.begin(ctx)
+	defer cancel()
 	defer a.Close()
 	for {
 		conn, err := dial()
 		if err == nil {
 			err = a.Serve(ctx, conn)
+		}
+		if errors.Is(err, errShutdown) {
+			return nil
 		}
 		if errors.Is(err, ErrRefused) || ctx.Err() != nil {
 			if ctx.Err() != nil {
@@ -142,6 +157,86 @@ func (a *Agent) Run(ctx context.Context, dial func() (*wire.Conn, error)) error 
 // RetryDelay is the pause before the agent connects again.
 var RetryDelay = time.Second
 
+// Listen serves the hub connections that arrive on ln, one at a time: a new
+// connection replaces the current one, whose hub is stale or draining. The
+// sessions continue between connections. It returns when ctx ends, when ln
+// fails or when the hub asks for a shutdown, and then kills the Claude
+// processes.
+func (a *Agent) Listen(ctx context.Context, ln net.Listener) error {
+	ctx, cancel := a.begin(ctx)
+	defer cancel()
+	defer a.Close()
+	conns := make(chan net.Conn)
+	failed := make(chan error, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				failed <- err
+				return
+			}
+			select {
+			case conns <- c:
+			case <-ctx.Done():
+				_ = c.Close()
+				return
+			}
+		}
+	}()
+	var cur *wire.Conn
+	served := make(chan error)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-failed:
+			return err
+		case c := <-conns:
+			if cur != nil {
+				_ = cur.Close()
+			}
+			conn := wire.NewConn(c, c, c)
+			cur = conn
+			go func() {
+				select {
+				case served <- a.Serve(ctx, conn):
+				case <-ctx.Done():
+				}
+			}()
+		case err := <-served:
+			if errors.Is(err, errShutdown) {
+				return nil
+			}
+			if err != nil && ctx.Err() == nil {
+				log.Printf("hub connection: %v", err)
+			}
+		}
+	}
+}
+
+// begin makes the context of Run or Listen, which the orphan delay ends,
+// and starts the delay: no hub is connected yet.
+func (a *Agent) begin(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	a.mu.Lock()
+	a.expire = cancel
+	a.armLocked()
+	a.mu.Unlock()
+	return ctx, cancel
+}
+
+// armLocked starts the orphan delay. a.mu must be held.
+func (a *Agent) armLocked() {
+	if a.cfg.OrphanTimeout <= 0 || a.expire == nil || a.orphan != nil {
+		return
+	}
+	expire, d := a.expire, a.cfg.OrphanTimeout
+	a.orphan = time.AfterFunc(d, func() {
+		log.Printf("no hub connection for %s: the agent ends its sessions and exits", d)
+		expire()
+	})
+}
+
 // Serve serves one hub connection until it closes or ctx ends.
 func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 	defer conn.Close()
@@ -149,8 +244,9 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 	defer stop()
 
 	host, _ := os.Hostname()
+	hash, _ := build.Hash()
 	if err := conn.Send(wire.Frame{Type: wire.Hello, Agent: a.cfg.Name, Token: a.cfg.Token, Host: host,
-		Claude: strings.Join(a.cfg.Claude, " ")}); err != nil {
+		Claude: strings.Join(a.cfg.Claude, " "), Version: wire.Version, Build: hash}); err != nil {
 		return err
 	}
 	f, err := conn.Recv()
@@ -164,6 +260,10 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 	// Announce the sessions and replay their logs; the hub skips what it has.
 	a.mu.Lock()
 	a.conn = conn
+	if a.orphan != nil {
+		a.orphan.Stop()
+		a.orphan = nil
+	}
 	for _, id := range a.order {
 		s := a.sessions[id]
 		announce := s.meta
@@ -178,6 +278,7 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 		a.mu.Lock()
 		if a.conn == conn {
 			a.conn = nil
+			a.armLocked()
 		}
 		a.mu.Unlock()
 	}()
@@ -201,6 +302,9 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 				_ = s.cmd.Process.Kill()
 			}
 			a.mu.Unlock()
+		case wire.Shutdown:
+			a.Close() // while connected: the hub gets the exit entries
+			return errShutdown
 		}
 	}
 }

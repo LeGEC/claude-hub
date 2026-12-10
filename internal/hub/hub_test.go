@@ -164,8 +164,9 @@ func TestDisconnectAndReplay(t *testing.T) {
 	}
 }
 
-// The sessions of a launched agent end with it.
-func TestLaunchedAgentEndExitsSessions(t *testing.T) {
+// The sessions of a launched agent do not end with its stream: the agent
+// can be a daemon, to which the hub attaches again.
+func TestLaunchedAgentEndKeepsSessions(t *testing.T) {
 	h := New(Config{Token: "tok"})
 	c, err := fakeAgent(t, h, "l", true)
 	if err != nil {
@@ -176,7 +177,26 @@ func TestLaunchedAgentEndExitsSessions(t *testing.T) {
 	event(c, id, 1, wire.SrcClaude, initEvent)
 	waitState(t, h, id, "idle")
 	c.Close()
-	waitState(t, h, id, "exited")
+	waitState(t, h, id, "disconnected")
+}
+
+// AC21: an agent of protocol version 1 does not know shutdown.
+func TestStopAgentVersions(t *testing.T) {
+	h := New(Config{Token: "tok"})
+	c, err := fakeAgent(t, h, "old", false) // its hello has no version
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := h.Agents(); len(a) != 1 || a[0].Version != 1 {
+		t.Fatalf("agents = %+v, want one of version 1", a)
+	}
+	if err := h.StopAgent("old"); !errors.Is(err, errTooOld) {
+		t.Errorf("StopAgent of a version 1 agent: %v", err)
+	}
+	if err := h.StopAgent("nobody"); !errors.Is(err, errNotFound) {
+		t.Errorf("StopAgent of an unknown agent: %v", err)
+	}
+	c.Close()
 }
 
 // The title comes from /rename; the model from init, then from the replies

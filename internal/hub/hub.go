@@ -28,6 +28,12 @@ type Config struct {
 	// Context ends the agents that the hub starts on an API request (AddVK).
 	// Default: never.
 	Context context.Context
+	// LaunchedFile is the launched-agents file. Empty: the hub keeps none.
+	LaunchedFile string
+	// OrphanTimeout is the --orphan-timeout of the agents that the hub
+	// starts in vk microVMs, unless the request gives one. Empty: the
+	// agent's default.
+	OrphanTimeout string
 }
 
 // Hub is the orchestrator state. All state is in memory.
@@ -36,12 +42,16 @@ type Hub struct {
 	mu       sync.Mutex
 	agents   map[string]*agentConn
 	sessions map[string]*session
-	order    []string // session ids in creation order
+	order    []string   // session ids in creation order
+	fileMu   sync.Mutex // guards the launched-agents file
 }
 
 type agentConn struct {
 	name, host string
 	claude     string // the agent's default command that runs claude
+	version    int    // protocol version, from hello
+	build      string // hash of the agent's binary, if it sent one
+	launched   bool   // the hub started it
 	conn       *wire.Conn
 }
 
@@ -119,9 +129,37 @@ func (h *Hub) ServeAgents(ln net.Listener) error {
 }
 
 // Launch runs cmd as an agent that speaks the wire protocol on its stdin/stdout.
-// The agent is registered as name. It returns when the agent exits or ctx ends.
+// The agent is registered as name, and recorded in the launched-agents
+// file. It returns when the stream ends or ctx ends.
 func (h *Hub) Launch(ctx context.Context, name string, cmd []string) error {
-	return h.launch(ctx, name, cmd, nil)
+	return h.launchRecorded(ctx, Launched{Name: name, Command: cmd}, cmd, nil)
+}
+
+// errNameInUse means that an agent of that name is connected.
+var errNameInUse = errors.New("agent name already in use")
+
+// launchRecorded is launch, with the entry l in the launched-agents file.
+// The entry is removed if the agent does not register, except when the
+// name belongs to a connected agent: then the entry is that agent's.
+func (h *Hub) launchRecorded(ctx context.Context, l Launched, cmd []string, ready func()) error {
+	h.mu.Lock()
+	_, used := h.agents[l.Name]
+	h.mu.Unlock()
+	if used {
+		return fmt.Errorf("%w: %s", errNameInUse, l.Name)
+	}
+	h.remember(l)
+	registered := false
+	err := h.launch(ctx, l.Name, cmd, func() {
+		registered = true
+		if ready != nil {
+			ready()
+		}
+	})
+	if !registered && !errors.Is(err, errNameInUse) && ctx.Err() == nil {
+		h.forget(l.Name)
+	}
+	return err
 }
 
 // launch is Launch; it calls ready (if not nil) when the agent is registered.
@@ -157,8 +195,8 @@ func (h *Hub) Close() {
 }
 
 // serveAgent serves one agent connection. A launched agent (name given) is
-// trusted without a token, and its sessions end with it. ready, if not nil,
-// is called when the agent is registered.
+// trusted without a token. ready, if not nil, is called when the agent is
+// registered.
 func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func()) error {
 	defer conn.Close()
 	hello, err := conn.Recv()
@@ -178,13 +216,14 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 	if name == "" {
 		name = hello.Host
 	}
-	a := &agentConn{name: name, host: hello.Host, claude: hello.Claude, conn: conn}
+	a := &agentConn{name: name, host: hello.Host, claude: hello.Claude, conn: conn,
+		version: max(hello.Version, 1), build: hello.Build, launched: launched}
 	h.mu.Lock()
 	if old := h.agents[name]; old != nil {
 		if launched {
 			h.mu.Unlock()
 			_ = conn.Send(wire.Frame{Type: wire.Error, Error: "agent name already in use: " + name})
-			return fmt.Errorf("duplicate agent name %q", name)
+			return fmt.Errorf("%w: %s", errNameInUse, name)
 		}
 		// The same agent connects again before its dead connection was
 		// noticed. A refusal would make it exit and kill its sessions.
@@ -193,7 +232,7 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 	h.agents[name] = a
 	h.mu.Unlock()
 	log.Printf("agent %q connected (host %q)", name, hello.Host)
-	defer h.agentGone(a, launched)
+	defer h.agentGone(a)
 
 	if err := conn.Send(wire.Frame{Type: wire.Welcome}); err != nil {
 		return err
@@ -230,23 +269,14 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 	}
 }
 
-// agentGone forgets the agent. The sessions of a launched agent ended with it.
-func (h *Hub) agentGone(a *agentConn, launched bool) {
+// agentGone forgets the connection. The sessions stay: the agent owns them,
+// and can connect again.
+func (h *Hub) agentGone(a *agentConn) {
 	log.Printf("agent %q disconnected", a.name)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.agents[a.name] != a { // replaced by a new connection of the same agent
-		return
-	}
-	delete(h.agents, a.name)
-	if !launched {
-		return
-	}
-	data, _ := json.Marshal(map[string]any{"type": "exit", "code": -1, "error": "agent exited"})
-	for _, s := range h.sessions {
-		if s.agent == a.name && !s.exited {
-			s.apply(Entry{Seq: len(s.log) + 1, Src: wire.SrcAgent, Data: data})
-		}
+	if h.agents[a.name] == a { // else: replaced by a new connection of the same agent
+		delete(h.agents, a.name)
 	}
 }
 
@@ -497,6 +527,9 @@ type AgentInfo struct {
 	Host     string `json:"host"`
 	Claude   string `json:"claude"` // default command that runs claude
 	Sessions int    `json:"sessions"`
+	Version  int    `json:"version"`  // protocol version
+	Build    string `json:"build"`    // hash of the agent's binary
+	Launched bool   `json:"launched"` // the hub started it
 }
 
 // Agents lists the connected agents, sorted by name.
@@ -511,7 +544,8 @@ func (h *Hub) Agents() []AgentInfo {
 				n++
 			}
 		}
-		out = append(out, AgentInfo{Name: a.name, Host: a.host, Claude: a.claude, Sessions: n})
+		out = append(out, AgentInfo{Name: a.name, Host: a.host, Claude: a.claude, Sessions: n,
+			Version: a.version, Build: a.build, Launched: a.launched})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
