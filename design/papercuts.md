@@ -24,3 +24,17 @@
   `{"type":"control_response","response":{"subtype":"success",...}}` on
   stdout, and the turn ends with a `result` of subtype
   `error_during_execution`.
+- In the Claude sandbox, `~/.cache/go-build` is read-only, and the error is
+  a misleading `imports net: cannot find package`. Set
+  `GOCACHE=/tmp/claude-gocache`.
+- `(*net.UnixConn).ReadMsgUnix` returns n = -1 with a timeout error: check
+  `n > 0` before slicing.
+- Closing a `*net.UnixListener` created by `net.Listen` removes the socket
+  file. Call `SetUnlinkOnClose(false)` before closing a listener whose
+  socket lives on (handoff). A listener from `net.FileListener` does not
+  remove the file.
+- A process stopped with `SIGSTOP` does not act on `SIGTERM` until
+  `SIGCONT`; only `SIGKILL` ends it.
+- `kill(pid, 0)` succeeds on a zombie: after killing a child of another
+  process, do not wait for it to disappear; wait for the resource (the TCP
+  port) instead.

@@ -162,6 +162,7 @@ type env struct {
 	token string
 	sock  string
 	ln    net.Listener
+	base  string // the hub URL, when the hub is not e.srv
 }
 
 func newEnv(t *testing.T) *env {
@@ -237,7 +238,11 @@ func (e *env) request(method, path string, body any) *http.Response {
 	} else {
 		r = bytes.NewReader(nil)
 	}
-	req, _ := http.NewRequest(method, e.srv.URL+path, r)
+	base := e.base
+	if base == "" {
+		base = e.srv.URL
+	}
+	req, _ := http.NewRequest(method, base+path, r)
 	req.Header.Set("Authorization", "Bearer "+e.token)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

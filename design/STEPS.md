@@ -107,3 +107,33 @@
 - Verified: `TestClaudePerSession`; dialog checked in headless Chromium
   (screenshot).
 - Status: done.
+
+## 9. Hub handoff
+
+- Goal: acceptance criteria 14–16: a new hub takes over the listeners of a
+  running hub with no failed connection, and replaces a stale one.
+- Done: `internal/handoff` (control-socket protocol: takeover request with
+  the token, listeners passed with `SCM_RIGHTS`, `done` after the drain;
+  `Release` duplicates a listener's socket and closes it without removing a
+  unix socket file; stale detection; `SO_PEERCRED` and `Kill` of a stale
+  hub). `hub --control PATH` (default `$XDG_RUNTIME_DIR/claude-hub.ctl`);
+  `runHub` takes over before it listens, uses the inherited listeners by
+  option name, drains (event streams ended through the server's base
+  context, `Shutdown` for the other requests, then the agent connections)
+  and keeps the hub file after a handoff. The token falls back to the hub
+  file's.
+- Verified:
+  - `internal/handoff` unit tests: listeners and the connection waiting in
+    the backlog pass over; unix socket files stay; bad token refused and the
+    next request served; no hub (no file, no listener); stale hub detected
+    in the timeout, with this process as peer, which `Kill` spares.
+  - e2e with hubs as processes: `TestHubHandoff` (a POST in progress
+    completes on the old hub, which exits 0; the agent process connects to
+    the new hub, which serves the same URL with the token of the hub file;
+    the session continues; another token is refused),
+    `TestHubStaleControlSocket`, `TestHubForcedTakeover` (a hub stopped with
+    `SIGSTOP` is killed, its port is taken).
+  - `go test -race -count=5 ./...` passes; macOS cross-build passes.
+- Not verified: the GUI in a browser across a handoff (the event stream
+  reconnects and skips the entries it has, as after a hub restart).
+- Status: done.

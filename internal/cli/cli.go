@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"bytes"
@@ -21,16 +22,20 @@ import (
 	"time"
 
 	"claude-hub/internal/agent"
+	"claude-hub/internal/handoff"
 	"claude-hub/internal/hub"
 	"claude-hub/internal/wire"
 )
 
 const usage = `usage:
-  claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]...
+  claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
   claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
   claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] VM
 
-The token comes from CLAUDE_HUB_TOKEN. The hub generates one if it is unset.
+The token comes from CLAUDE_HUB_TOKEN. The hub takes the one of the hub file
+($XDG_RUNTIME_DIR/claude-hub.json), or generates one, if it is unset.
+A new hub takes over the listeners of the hub that runs on the same control
+socket (default $XDG_RUNTIME_DIR/claude-hub.ctl), if it has its token.
 "vk" asks the running hub to start an agent inside the vk microVM. Without
 --hub, it finds the hub through $XDG_RUNTIME_DIR/claude-hub.json.
 `
@@ -79,9 +84,19 @@ func splitAddr(s string) (network, addr string, err error) {
 	return network, addr, nil
 }
 
+// Handoff timeouts: see "Hub handoff" in design/SPEC.md.
+const (
+	handoffAnswer = 2 * time.Second  // a hub that does not answer is stale
+	handoffDone   = 30 * time.Second // the old hub drains
+	handoffDrain  = 10 * time.Second // HTTP requests in progress
+	staleGrace    = 2 * time.Second  // between SIGTERM and SIGKILL of a stale hub
+	portRelease   = 5 * time.Second  // a killed hub's TCP port becomes free
+)
+
 func runHub(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
 	httpAddr := fs.String("http", "127.0.0.1:8765", "GUI and API listen address")
+	control := fs.String("control", defaultControlPath(), "control socket, for the handoff to a new hub ('' to turn it off)")
 	var agentAddrs, launches, vks multiFlag
 	fs.Var(&vks, "vk", "VM: start an agent inside this vk microVM (repeatable)")
 	fs.Var(&agentAddrs, "agents", "agent listener, unix:PATH or tcp:ADDR (repeatable)")
@@ -89,36 +104,62 @@ func runHub(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	for _, l := range launches {
+		if name, command, ok := strings.Cut(l, "="); !ok || name == "" || strings.TrimSpace(command) == "" {
+			return fmt.Errorf("bad --launch %q: want NAME=COMMAND", l)
+		}
+	}
 	token := os.Getenv("CLAUDE_HUB_TOKEN")
+	if token == "" {
+		token = readHubFile().Token
+	}
 	if token == "" {
 		token = hub.NewToken()
 	}
-	h := hub.New(hub.Config{Token: token, Context: ctx})
 
+	// Take over from a running hub, before listening.
+	ls := listeners{inherited: map[string]net.Listener{}}
+	if *control != "" {
+		if err := ls.takeOver(*control, token); err != nil {
+			return err
+		}
+	}
+	defer ls.closeInherited()
+
+	h := hub.New(hub.Config{Token: token, Context: ctx})
+	own := map[string]net.Listener{} // the listeners to hand over, by name
 	for _, a := range agentAddrs {
 		network, addr, err := splitAddr(a)
 		if err != nil {
 			return err
 		}
-		if network == "unix" {
-			_ = os.Remove(addr)
-		}
-		ln, err := net.Listen(network, addr)
+		ln, err := ls.listen("agents:"+a, network, addr)
 		if err != nil {
 			return err
 		}
-		if network == "unix" {
-			_ = os.Chmod(addr, 0o600)
-		}
 		defer ln.Close()
+		own["agents:"+a] = ln
 		log.Printf("agents: listening on %s", a)
 		go func() { _ = h.ServeAgents(ln) }()
 	}
-	for _, l := range launches {
-		name, command, ok := strings.Cut(l, "=")
-		if !ok || name == "" || strings.TrimSpace(command) == "" {
-			return fmt.Errorf("bad --launch %q: want NAME=COMMAND", l)
+	ln, err := ls.listen("http:"+*httpAddr, "tcp", *httpAddr)
+	if err != nil {
+		return err
+	}
+	own["http:"+*httpAddr] = ln
+	var ctl *net.UnixListener
+	if *control != "" {
+		l, err := ls.listen(handoff.Control, "unix", *control)
+		if err != nil {
+			return err
 		}
+		ctl = l.(*net.UnixListener)
+		defer ctl.Close()
+	}
+	ls.closeInherited() // the ones that this hub does not use
+
+	for _, l := range launches {
+		name, command, _ := strings.Cut(l, "=")
 		go func() {
 			if err := h.Launch(ctx, name, strings.Fields(command)); err != nil && ctx.Err() == nil {
 				log.Printf("launched agent %q: %v", name, err)
@@ -133,18 +174,138 @@ func runHub(ctx context.Context, args []string) error {
 		}()
 	}
 
-	ln, err := net.Listen("tcp", *httpAddr)
-	if err != nil {
-		return err
-	}
-	defer writeHubFile(hubInfo{URL: "http://" + guiHost(ln.Addr()), Token: token})()
-	srv := &http.Server{Handler: h.Handler()}
+	// The event streams follow streams, not the request: a drain ends them.
+	streams, endStreams := context.WithCancel(ctx)
+	defer endStreams()
+	srv := &http.Server{Handler: h.Handler(), BaseContext: func(net.Listener) context.Context { return streams }}
 	go func() { <-ctx.Done(); _ = srv.Close() }()
+
+	var handingOver atomic.Bool
+	handedOver := make(chan error, 1)
+	if ctl != nil {
+		go func() {
+			handedOver <- handoff.Serve(ctl, token, func() (map[string]*os.File, error) {
+				log.Printf("handoff: a new hub takes over: handing over the listeners")
+				handingOver.Store(true)
+				files := map[string]*os.File{}
+				var errs []error
+				for name, l := range own {
+					f, err := handoff.Release(l)
+					if err != nil {
+						errs = append(errs, fmt.Errorf("%s: %w", name, err))
+						continue
+					}
+					files[name] = f
+				}
+				return files, errors.Join(errs...)
+			}, func() {
+				endStreams()
+				dctx, cancel := context.WithTimeout(ctx, handoffDrain)
+				defer cancel()
+				_ = srv.Shutdown(dctx)
+				h.Close() // the agents connect again, to the new hub
+			})
+		}()
+	}
+
+	removeHubFile := writeHubFile(hubInfo{URL: "http://" + guiHost(ln.Addr()), Token: token})
 	fmt.Fprintf(os.Stderr, "claude-hub: GUI at http://%s/?token=%s\n", guiHost(ln.Addr()), token)
-	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+	err = srv.Serve(ln)
+	if handingOver.Load() {
+		// The new hub owns the listeners and rewrites the hub file.
+		if err := <-handedOver; err != nil {
+			return fmt.Errorf("handoff: %w", err)
+		}
+		log.Printf("handoff: done")
+		return nil
+	}
+	removeHubFile()
+	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// listeners creates the hub's listeners, from the ones inherited from the
+// previous hub when there are.
+type listeners struct {
+	inherited map[string]net.Listener // by name, until used
+	forced    bool                    // a stale hub was killed: its TCP ports become free
+}
+
+// takeOver takes the listeners of the hub on the control socket, after it
+// drained, or kills it if it does not answer.
+func (ls *listeners) takeOver(control, token string) error {
+	t, err := handoff.Request(control, token, handoffAnswer)
+	var stale *handoff.StaleError
+	switch {
+	case err == nil:
+		log.Printf("handoff: taking over from the running hub")
+		if err := t.Wait(handoffDone); err != nil {
+			log.Printf("handoff: %v; serving anyway", err)
+		}
+		ls.inherited = t.Listeners
+	case errors.Is(err, handoff.ErrNoHub):
+	case errors.As(err, &stale):
+		log.Printf("handoff: %v on %s: forced takeover", stale, control)
+		stale.Kill(staleGrace)
+		ls.forced = true
+	case errors.Is(err, handoff.ErrRefused):
+		return fmt.Errorf("a hub runs on %s and %v (set CLAUDE_HUB_TOKEN to its token)", control, err)
+	default:
+		return fmt.Errorf("take over the running hub: %w", err)
+	}
+	return nil
+}
+
+// listen returns the inherited listener name, or a new one.
+func (ls *listeners) listen(name, network, addr string) (net.Listener, error) {
+	if ln := ls.inherited[name]; ln != nil {
+		delete(ls.inherited, name)
+		log.Printf("handoff: inherited %s", name)
+		return ln, nil
+	}
+	if network == "unix" {
+		_ = os.Remove(addr)
+	}
+	ln, err := net.Listen(network, addr)
+	for deadline := time.Now().Add(portRelease); err != nil && ls.forced && network == "tcp" &&
+		errors.Is(err, syscall.EADDRINUSE) && time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+		ln, err = net.Listen(network, addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if network == "unix" {
+		_ = os.Chmod(addr, 0o600)
+	}
+	return ln, nil
+}
+
+func (ls *listeners) closeInherited() {
+	for name, ln := range ls.inherited {
+		_ = ln.Close()
+		delete(ls.inherited, name)
+	}
+}
+
+// defaultControlPath is the control socket, or "" without XDG_RUNTIME_DIR.
+func defaultControlPath() string {
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "claude-hub.ctl")
+}
+
+// readHubFile returns the content of the hub file, or zero.
+func readHubFile() hubInfo {
+	var info hubInfo
+	if data, err := os.ReadFile(hubFilePath()); err == nil {
+		_ = json.Unmarshal(data, &info)
+	}
+	return info
 }
 
 func guiHost(a net.Addr) string {

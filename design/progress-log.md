@@ -51,3 +51,20 @@
   ASCII art) until the description said that the user reads the session in
   a GUI that renders HTML. Containment tested with headless Chromium driven
   over CDP from node (no playwright package here).
+
+## 2026-12-10 — Hub handoff
+
+- User request: a new hub takes over the sockets of a running hub, with a
+  token check; a stale hub is replaced by force. Question: on the current
+  socket or on a control socket? Chosen: a separate unix control socket
+  (reasons in SPEC "Hub handoff": descriptors pass only over a unix socket,
+  the HTTP socket is TCP, and the agent and HTTP sockets keep one protocol
+  each).
+- Not committed: the working tree already held uncommitted changes in the
+  same files (steps 5–8), so commits would have mixed them.
+- Goal tests first (e2e, hubs as processes): failed for the right reasons.
+  First implementation passed the handoff and stale-file tests; the forced
+  takeover panicked: `ReadMsgUnix` returns n = -1 on a timeout.
+- A stopped (`SIGSTOP`) hub ignores `SIGTERM` until it continues, so the
+  forced path needs the `SIGKILL` after the grace delay; the e2e test
+  covers it.

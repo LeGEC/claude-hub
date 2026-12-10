@@ -63,4 +63,17 @@ An agent that connects with `unix:` or `tcp:` keeps its sessions when the
 hub stops, and connects again when the hub is back. The sessions of a
 launched agent (`--launch`, `--vk`, `claude-hub vk`) end with the hub.
 
+### Replacing a running hub
+
+Start the new hub (for example a new build) with the same options: it takes
+over the listening sockets of the running hub, which finishes the requests in
+progress and exits. No connection is refused in between; the agents connect
+again and the GUI keeps working on the same URL. The two hubs meet on
+`$XDG_RUNTIME_DIR/claude-hub.ctl` (`--control PATH` to change it, `--control ''`
+to turn it off, for example for a second, independent hub). The new hub needs
+the token of the running one: `CLAUDE_HUB_TOKEN`, or, when it is unset, the
+token of the hub file. A hub that does not answer within 2 s is killed and
+replaced. The launched agents end with the old hub; the new hub starts its
+own `--launch` and `--vk` agents.
+
 `--claude` and `--launch` commands are split on spaces (no quoting).
