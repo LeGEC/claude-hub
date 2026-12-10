@@ -4,6 +4,11 @@ vars:
   BIN: ./claude-hub
   SOCK: '{{env "XDG_RUNTIME_DIR" | default "/tmp"}}/claude-hub.sock'
   LOG: '{{env "XDG_RUNTIME_DIR" | default "/tmp"}}/claude-hub.log'
+  # Font Awesome Free, for the GUI icons. To upgrade: change the version and
+  # the sha256 of the npm tarball, then run `task fontawesome`.
+  FA_VERSION: 7.3.1
+  FA_SHA256: ca4e32843bd81711894385c2466fb19c55cfd32ef3c58830b2d1df7bd42e6571
+  FA_DIR: internal/hub/web/fontawesome
 
 tasks:
   default:
@@ -11,6 +16,7 @@ tasks:
 
   build:
     desc: Build the static binary
+    deps: [fontawesome]
     env: { CGO_ENABLED: "0" }
     sources: ["**/*.go", "internal/hub/web/**", "internal/agent/plugin/**", go.mod]
     generates: ["{{.BIN}}"]
@@ -19,11 +25,13 @@ tasks:
 
   test:
     desc: Run the tests
+    deps: [fontawesome]
     cmds:
       - go test ./...
 
   test:race:
     desc: Run the tests with the race detector (needs cgo)
+    deps: [fontawesome]
     env: { CGO_ENABLED: "1" }
     cmds:
       - go test -race ./...
@@ -65,3 +73,19 @@ tasks:
       - task: test
       - task: build
       - "{{.BIN}} upgrade"
+
+  fontawesome:
+    desc: Download Font Awesome Free (pinned version and checksum) into the GUI files, which the binary embeds
+    status:
+      - test "$(cat {{.FA_DIR}}/VERSION 2>/dev/null)" = "{{.FA_VERSION}}"
+    cmds:
+      - rm -rf .task/fontawesome && mkdir -p .task/fontawesome
+      - curl -fsSL -o .task/fontawesome/fa.tgz https://registry.npmjs.org/@fortawesome/fontawesome-free/-/fontawesome-free-{{.FA_VERSION}}.tgz
+      - echo "{{.FA_SHA256}}  .task/fontawesome/fa.tgz" | sha256sum -c --quiet -
+      - >-
+        tar -xzf .task/fontawesome/fa.tgz -C .task/fontawesome
+        package/LICENSE.txt package/css/fontawesome.min.css package/css/solid.min.css package/css/regular.min.css
+        package/webfonts/fa-solid-900.woff2 package/webfonts/fa-regular-400.woff2
+      - rm -rf {{.FA_DIR}} && mv .task/fontawesome/package {{.FA_DIR}}
+      - echo {{.FA_VERSION}} > {{.FA_DIR}}/VERSION
+      - rm -rf .task/fontawesome

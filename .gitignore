@@ -2,3 +2,4 @@
 /.task/
 /.virtkit/local.toml
 /.virtkit/local.env
+/internal/hub/web/fontawesome/

@@ -7,10 +7,17 @@ web GUI; an agent next to each Claude relays the session. See
 ## Build and test
 
 ```bash
+task fontawesome                                        # GUI icons, see below
 CGO_ENABLED=0 go build -o claude-hub ./cmd/claude-hub   # one static binary
 go test ./...
 CGO_ENABLED=1 go test -race ./...
 ```
+
+`task build` and `task test` run `task fontawesome` first. It downloads
+[Font Awesome Free](https://fontawesome.com) (pinned version and sha256 in
+`Taskfile.yml`) into `internal/hub/web/fontawesome/`, which is not in git;
+the binary embeds it, so the GUI needs no network. License: icons CC BY 4.0,
+fonts SIL OFL 1.1, code MIT (`internal/hub/web/fontawesome/LICENSE.txt`).
 
 ## Run
 
