@@ -1,0 +1,34 @@
+version: "3"
+
+vars:
+  BIN: ./claude-hub
+  SOCK: '{{env "XDG_RUNTIME_DIR" | default "/tmp"}}/claude-hub.sock'
+
+tasks:
+  default:
+    deps: [build]
+
+  build:
+    desc: Build the static binary
+    env: { CGO_ENABLED: "0" }
+    sources: ["**/*.go", "internal/hub/web/**", "internal/agent/plugin/**", go.mod]
+    generates: ["{{.BIN}}"]
+    cmds:
+      - go build -o {{.BIN}} ./cmd/claude-hub
+
+  test:
+    desc: Run the tests
+    cmds:
+      - go test ./...
+
+  test:race:
+    desc: Run the tests with the race detector (needs cgo)
+    env: { CGO_ENABLED: "1" }
+    cmds:
+      - go test -race ./...
+
+  run:
+    desc: "Build if needed, then run the hub (extra hub options after --, e.g. task run -- --vk myvm)"
+    deps: [build]
+    cmds:
+      - "{{.BIN}} hub --agents unix:{{.SOCK}} {{.CLI_ARGS}}"
