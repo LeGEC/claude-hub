@@ -94,11 +94,11 @@ frames are multiplexed by session id.
 
 | Frame `type` | Direction | Fields | Meaning |
 |---|---|---|---|
-| `hello` | agent → hub | `agent`, `token`, `host` | First frame. |
+| `hello` | agent → hub | `agent`, `token`, `host`, `claude` | First frame. `claude`: the agent's default command. |
 | `welcome` | hub → agent | | Token accepted. |
 | `error` | hub → agent | `error` | Connection refused (bad token, name in use). The agent exits. |
 | `session` | agent → hub | `session`, `cwd`, `model`, `permission_mode` | After `welcome`: announces a session that the agent already has. |
-| `start` | hub → agent | `session`, `cwd`, `model`, `permission_mode`, `resume` | Start a Claude process. |
+| `start` | hub → agent | `session`, `cwd`, `model`, `permission_mode`, `resume`, `claude` | Start a Claude process, with `claude` (split on spaces) instead of the default if set. |
 | `input` | hub → agent | `session`, `data` | One stream-json line for Claude's stdin. |
 | `stop` | hub → agent | `session` | Kill the Claude process. |
 | `event` | agent → hub | `session`, `seq`, `src`, `data` | One log entry. |
@@ -185,9 +185,9 @@ be a loopback name or address (protection against DNS rebinding).
 
 | Method, path | Body | Result |
 |---|---|---|
-| `GET /api/agents` | | `[{name, host, sessions}]` |
-| `GET /api/sessions` | | `[{id, agent, cwd, state, claude_session_id, pending}]` |
-| `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume}` | `{id}` |
+| `GET /api/agents` | | `[{name, host, claude, sessions}]` |
+| `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, pending}]` |
+| `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume, claude}` | `{id}` |
 | `POST /api/sessions/{id}/messages` | `{text}` | 204 |
 | `POST /api/sessions/{id}/permissions/{request_id}` | `{allow, message, updated_input}` | 204 |
 | `POST /api/sessions/{id}/interrupt` | | 204 |
@@ -246,7 +246,9 @@ dependency.
 
 `index.html` + `app.js` + `style.css`. A side bar lists agents and sessions
 with their state (refreshed every 2 s), so that the sessions that wait for
-the user are visible at a glance, and has a "new session" form. The main pane
+the user are visible at a glance, and a "+ New session…" button that opens
+a dialog with the session options. Its "Claude command" field starts with
+the `--claude` of the chosen agent; Resume reuses the session's command. The main pane
 shows the transcript of the selected session: user and assistant text, tool
 calls, tool results, turn results with cost, and permission prompts with
 Allow/Deny buttons. A question of Claude is a form: one group per question
@@ -296,6 +298,8 @@ the stream-json protocol.
     in a sandboxed frame that cannot reach the GUI page, the hub's storage
     and API, or the network. (Automated: plugin files and options, sandbox
     attributes, policy header. The isolation itself: by hand in a browser.)
+13. A session can run another command than the agent's default; the
+    agents list shows the default.
 
 ## Open questions
 
@@ -309,5 +313,8 @@ the stream-json protocol.
 - "Always allow" answers (`permission_suggestions` of the request).
 - Restart of a launched agent that ended.
 - A limit on the directories that an agent accepts.
+- The `claude` field of a session lets a holder of the hub token run any
+  command as the agent's user. An agent option to accept only a list of
+  commands would close it.
 - The TCP listener sends the token in clear text: use it only on a
   host-only network (for example the bridge of a microVM).
