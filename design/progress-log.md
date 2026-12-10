@@ -185,3 +185,25 @@
   claude was `sh -c '...; sleep 30'`, and the killed `sh` left a `sleep`
   that held the pipe. Final runs: `go test -count=2 ./...` and
   `go test -race ./...` pass, no daemon and no state file left.
+
+## 2026-12-11 — The hub names and sends the agent's binary
+
+- User question: where does an agent get its new binary? Answer of step
+  13: from its own path, or from a path that the hub sends after a copy
+  with `vk exec`. Both guess at a file system; the agent could become a
+  build that is not the hub's. User: implement the proposal (hash in
+  `upgrade`, transfer on the agent connection).
+- Protocol version 3 was changed in place (`path` removed from `upgrade`,
+  `need` and `blob` added): it existed for one day, and no agent of that
+  version is in service.
+- The transfer reuses the frame loop: a part is a frame like another, so
+  inputs and stops pass between parts, and the hub sends from a goroutine
+  so that its reader of the agent's frames does not block.
+- The hash names a file in the agent's directory: the agent accepts only
+  64 hexadecimal characters.
+- A shared temporary directory with a fixed name would let another user
+  of the machine swap the file between the hash check and the `exec`: the
+  fallback is a directory from `os.MkdirTemp`, kept across the `exec` in
+  the state file.
+- All tests passed at the first run. The other session announced a second
+  task (history of conversations; it will take protocol version 4).

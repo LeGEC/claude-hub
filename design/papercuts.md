@@ -104,3 +104,9 @@
   child that holds its stdout (a wrapper, `sh -c '...; sleep 30'`), the
   exit entry comes when the child ends. In a test, end the script with
   `exec`.
+- `encoding/json` writes a `[]byte` field as base64: a binary travels in a
+  JSON frame with no code. Keep a part well under `wire.MaxLine`.
+- The hub of an in-process test is the test binary: `build.Sum()` there is
+  the hash of `os.Args[0]`.
+- `git add DIR` also takes the new files of another session in that
+  directory: name the files.

@@ -272,9 +272,37 @@
 
 - Goal: acceptance criteria 27–28 in their present form: an agent becomes
   the build of its hub wherever it runs, and never another build.
-- Path: `upgrade` carries the SHA-256 of the hub's binary; the agent uses
-  a local file with that hash, or asks for the binary (`need`) and gets it
-  in `blob` frames on the same connection; `os` and `arch` in `hello`.
-  This replaces the two ways of step 13 (the file at the agent's path,
-  whatever it is, and a copy through `vk exec`).
-- Status: planned.
+- Done:
+  - `internal/agent/binary.go`: a local file with the hash (own path, then
+    `STATE/bin/claude-hub-BUILD`), else `need`; reception of the `blob`
+    frames into a temporary file, hash check, rename; a private temporary
+    directory when the state directory cannot be written; the binaries
+    other than the running and the previous one are removed after an
+    upgrade.
+  - `internal/hub/agentupgrade.go`: `upgrade` with the SHA-256 of the
+    hub's binary, `sendBinary` (parts of 1 MiB, outside the reader of the
+    agent's frames), refusal for another platform. The hub no longer
+    copies through `vk exec` for an upgrade.
+  - `os` and `arch` in `hello` and in `GET /api/agents`;
+    `build.Sum`, `build.Open`.
+  - This replaces the two ways of step 13: the file at the agent's path,
+    whatever build it was, and a path sent by the hub.
+- Verified:
+  - e2e: `TestAgentUpgradeInPlace` (agent of an older build: the hub sends
+    its binary, which lands in `STATE/bin` with the right hash and mode;
+    same agent and claude pids, 7 entries; a second upgrade sends
+    nothing), `TestAgentUpgradeFromOwnPath` (the hub's build at the
+    agent's path: nothing is sent), `TestDetachedAgentUpgrade`.
+  - Unit: `TestRefusedBinary` (a hash that is not one, a part not asked
+    for, a wrong hash: an `error` frame each, no file left, the agent
+    still serves), `TestPruneBinaries`, `TestUpgradeAgentRefusals`
+    (another platform, version 2, unknown agent).
+  - `go test -race -count=2 ./...` passes; macOS cross-build passes. The
+    staged tree was tested in a separate checkout before the commit.
+  - By hand, two static builds: a hub and a launched detached agent of an
+    older build. `claude-hub upgrade --agent`: 12 MB sent, the agent has
+    the hub's build after 0.1 s, same daemon pid, the session answers.
+- Not covered: a transfer through a real `vk exec` or `ssh` stream; a
+  directory that does not allow execution (the `version` check refuses,
+  by the same code as any binary that does not run).
+- Status: done.

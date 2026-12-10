@@ -34,8 +34,10 @@ options, and the new hub takes over. The GUI shows a "Restart on new build"
 button while the binary on disk differs from the running one. With
 `hub --upgrade-from PATH`, the next build is read from another file.
 
-`claude-hub upgrade --agent NAME` makes an agent execute the new binary
-at its own path, in place: the Claude processes and the sessions stay.
+`claude-hub upgrade --agent NAME` makes an agent become the hub's build,
+in place: the Claude processes and the sessions stay. The hub names its
+build by hash; an agent that does not have that binary gets it from the
+hub on its connection, wherever it runs.
 An agent of an older build that cannot do that still works with a new
 hub; `POST /api/sessions/ID/move` moves a session to another agent on
 the same machine (stop, then resume). An agent keeps the session logs in
