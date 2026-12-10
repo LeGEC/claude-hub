@@ -12,3 +12,15 @@
   its own command line. Use `pkill -x claude-hub`.
 - With `--replay-user-messages`, claude also echoes the `control_response`
   lines that the host sends.
+- `pgrep -f PATTERN | head -1` has the same trap as `pkill -f`: it can
+  return the calling shell. Keep `$!` when a script starts a process.
+- `net.Pipe` is unbuffered: a write blocks until the other side reads. Do
+  not use it to fake an agent connection.
+- `httptest.Server.Close` blocks while a streaming response (SSE) is open.
+  Call `CloseClientConnections` first.
+- claude's Bash tool refuses a standalone `sleep N`. For a long-running
+  command in a test, use `python3 -c "import time; time.sleep(90)"`.
+- The interrupt control request gets
+  `{"type":"control_response","response":{"subtype":"success",...}}` on
+  stdout, and the turn ends with a `result` of subtype
+  `error_during_execution`.

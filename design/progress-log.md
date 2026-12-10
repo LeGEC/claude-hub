@@ -20,3 +20,18 @@
   allow, stop, stdio launch, resume. Real claude also echoes
   `control_response` lines (from `--replay-user-messages`); the GUI ignores
   them.
+- Consolidation tests. A hub test hung: `net.Pipe` has no buffer, so the
+  hub's `start` send waited for the test's read. Switched to a unix socket.
+- Architecture review (user request): the hub owned all state, and the
+  agent killed claude when the connection closed, so a hub restart lost
+  everything. Re-designed: agent-owned logs with both directions, replay,
+  derived state, interrupt. `--replay-user-messages` and the hub-side
+  `permission_answer` entries are gone.
+- Found while writing it: a reconnecting agent refused as "name in use"
+  would exit and kill its sessions. The hub now replaces the stale
+  connection.
+- `TestHubRestart` failed first for two test reasons: `httptest.Server.Close`
+  waits for the open SSE stream (close client connections first), and the
+  message was sent before claude's `init` line, so the input was entry 1.
+- Real-claude smoke test of restart and interrupt passed. A bare
+  `sleep 60` cannot be used for such a test: claude's Bash tool refuses it.
