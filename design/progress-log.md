@@ -146,3 +146,37 @@
   probation.
 - The hub command was linear; it now has a loop around the serving part.
   The hub object, with the logs, lives across the loop.
+
+## 2026-12-10 — Agents of another build
+
+- Design choice: the state file of an upgrade holds the whole logs, not a
+  pointer to the log files. So the upgrade in place works with no state
+  directory (the read-only sandbox of this very session), and the log
+  files are a separate feature.
+- `exec.Cmd.StdinPipe` hides the `*os.File` behind a wrapper: the agent now
+  makes the pipes with `os.Pipe`. Descriptors are passed as duplicates
+  (`dup` clears close-on-exec), not with `File.Fd`, which would make the
+  file blocking and break the read deadline if the `exec` fails.
+- The new tests passed at the first run. Then `TestAgentReconnectSameHub`,
+  an old test, failed 1 run in 20 with three different symptoms (no init,
+  a 502, no reply). First guess: a defect of the new reader of Claude's
+  output. Wrong. Debug lines in the agent showed `hub refused the
+  connection` with an empty reason: the first frame was an `input`, not
+  `welcome`. The hub listed the agent before it sent `welcome`, and the
+  test's API call went through in between. Old defect, made more likely by
+  `Hub.Close` now forgetting its connections at once (the test no longer
+  waits on a stale entry). Fixed in the hub; 120 runs pass.
+- One full run of `go test -count=3 ./...` was ended by its 580 s limit
+  after the e2e package. Not reproduced: the same packages pass alone and
+  together afterwards. The other session was writing test files in
+  `internal/hub` at that time.
+- The other session (resume action) announced its footprint in `wire.go`,
+  `hub.go`, `http.go`. The commit of this step was staged as "working tree
+  minus its lines", and the staged tree was checked out to `/tmp/idx`,
+  vetted and tested there before the commit.
+- Its suggestion, not done: `MoveSession` could set `Resumes` so that the
+  GUI shows the moved session as the continuation of the old one. The field
+  is not committed yet.
+- Found in the smoke test preparation: `vkInstall` copied the file at the
+  binary's path under the hash of the running binary. Fixed
+  (`/proc/self/exe`).

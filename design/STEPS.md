@@ -231,9 +231,37 @@
 - Goal: acceptance criteria 27–30: an agent becomes a new build without
   the loss of its sessions; where it cannot, a session moves to another
   agent; the transcripts outlive the agent process.
-- Path: the agent executes the new binary in place on an `upgrade` frame,
-  with the sessions, the pipes of the Claude processes and the daemon's
-  socket passed through a state file; log files in the state directory,
-  loaded at startup; `POST /api/sessions/{id}/move` (stop, then start with
-  `resume`).
-- Status: planned.
+- Done:
+  - `internal/agent/reexec.go`: `upgrade` frame (protocol version 3),
+    check of the binary, readers stopped with a read deadline, state file,
+    `exec` in place, `Restore` in the new image. The agent makes the pipes
+    of Claude itself (`os.Pipe`), and reads lines with its own buffer, so
+    that an incomplete line passes too.
+  - `internal/agent/logfile.go`: one file per session log in
+    `STATE/logs/NAME/`, loaded at startup, removed 7 days after the end.
+  - `internal/hub/agentupgrade.go`: `UpgradeAgent`
+    (`POST /api/agents/NAME/upgrade`, `claude-hub upgrade --agent NAME`) and
+    `MoveSession` (`POST /api/sessions/ID/move`).
+  - Hub: `welcome` is sent before the agent is listed; `Close` forgets the
+    connections that it closes.
+- Verified:
+  - e2e: `TestAgentUpgradeInPlace` (a file that does not run is refused
+    and the session continues; a new build at the agent's path: same agent
+    pid, same claude pid, new build in the hub, 10 entries with none lost
+    or doubled; a second upgrade), `TestDetachedAgentUpgrade` (the daemon
+    keeps its pid and its socket, the hub attaches again),
+    `TestMoveSession`, `TestLogsOutliveAgent` (agent killed, new hub, new
+    agent: the session is `exited` with its log; a read-only state
+    directory works in memory).
+  - Unit: `TestLoadLogs`, `TestWelcomeIsFirstFrame`.
+  - `TestAgentReconnectSameHub`: 120 runs with no failure after the
+    `welcome` fix (it failed about 1 run in 20 before).
+  - `go test -race -count=2` passes; macOS cross-build passes.
+  - By hand, with the static binary and a shell script as claude: hub with
+    a launched detached agent, `claude-hub upgrade` (new hub pid, same
+    URL, the session is there), `claude-hub upgrade --agent` (same daemon
+    pid, new build), a message after each, `vk --stop`: no process left.
+- Not covered: an incomplete line of Claude's output at the moment of the
+  upgrade (the code keeps it; no test produces one); `UpgradeAgent` on a
+  real vk VM.
+- Status: done.

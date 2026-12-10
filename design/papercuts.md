@@ -84,3 +84,19 @@
 - With a probation, a hub that handed over exits later: `startHub` gives
   `--probation 200ms`; a test that waits for that exit must not give a
   long one.
+- `exec.Cmd.StdinPipe` returns a wrapper, not the `*os.File`. To keep or
+  pass the descriptor, make the pipe with `os.Pipe` and give the other end
+  to `cmd.Stdin`.
+- `(*os.File).Fd` puts the file in blocking mode: the deadlines stop
+  working. To use the descriptor and keep the file as it is, go through
+  `SyscallConn().Control`.
+- `syscall.Dup` gives a descriptor without close-on-exec: that is how a
+  descriptor passes through `syscall.Exec`. In the new image, call
+  `syscall.SetNonblock(fd, true)` before `os.NewFile` to get a file that
+  takes deadlines.
+- After `exec`, `os.FindProcess(pid).Wait()` still reaps a child of the old
+  image: the process id is the same.
+- To check that a commit made from a part of the working tree is whole:
+  `git checkout-index -a --prefix=/tmp/idx/`, then build and test there.
+- A hub lists an agent only after `welcome`. A test that plays the hub on
+  a raw connection must do the same before it sends another frame.

@@ -130,6 +130,10 @@ frames are multiplexed by session id.
 After `welcome`, the agent announces each of its sessions and sends its
 complete log again. The hub ignores the entries it already has (by `seq`).
 
+The hub sends `welcome` before it lists the agent. An API call that uses
+the agent as soon as it is listed then cannot put its frame first: the
+agent reads its first frame as the answer to `hello`.
+
 In stdio mode (`--launch`) the hub started the agent itself, so the token is
 not checked.
 
