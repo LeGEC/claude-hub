@@ -57,6 +57,7 @@ A local orchestrator for Claude Code sessions:
 
 - `claude-hub hub` — the hub.
 - `claude-hub agent` — the agent. It runs one Claude process per session.
+- `claude-hub vk VM` — asks the running hub to start an agent in a vk microVM.
 
 ### Where a session runs
 
@@ -64,7 +65,7 @@ A local orchestrator for Claude Code sessions:
 |---|---|
 | Host | Agent on the host, connected to the hub unix socket, or started by the hub with `--launch`. |
 | bwrap | Agent on the host, `--claude` set to the sandbox wrapper. Claude is sandboxed, the agent is not. The stream-json protocol passes through the wrapper unchanged. Alternative: the hub starts the agent inside bwrap with `--launch` (stdio), or the hub unix socket is bound into the sandbox. |
-| microVM | Agent inside the VM. Either it connects out to the hub (`--hub tcp:HOST:PORT`), or the hub starts it through a command that forwards stdio (`--launch vm='ssh vm claude-hub agent --hub stdio'`, or the VM tool's exec command). |
+| microVM | Agent inside the VM. Either it connects out to the hub (`--hub tcp:HOST:PORT`), or the hub starts it through a command that forwards stdio (`--launch vm='ssh vm claude-hub agent --hub stdio'`, or the VM tool's exec command). For a vk microVM, the hub does this itself: see "vk microVMs". |
 
 ### Ownership of the session state
 
@@ -129,8 +130,11 @@ not checked.
 - Agent listeners: `--agents unix:PATH` and/or `--agents tcp:ADDR`
   (repeatable). `--launch NAME=COMMAND` (repeatable) starts an agent with the
   wire protocol on its stdin/stdout.
+- `--vk VM` (repeatable) starts an agent inside a vk microVM.
 - `--http ADDR` (default `127.0.0.1:8765`), token from `CLAUDE_HUB_TOKEN` or
-  generated at startup. The hub prints the GUI URL with the token.
+  generated at startup. The hub prints the GUI URL with the token, and
+  writes `{url, token}` to `$XDG_RUNTIME_DIR/claude-hub.json` (mode 0600;
+  removed at exit) so that a command on the host finds the running hub.
 - State is in memory: the connected agents, and a copy of each session log.
 - The state of a session is derived:
 
@@ -141,6 +145,31 @@ not checked.
   | `permission` | At least one permission prompt is pending. |
   | `working` | A user message was sent and no `result` came after it. |
   | `idle` | Otherwise: Claude waits for a message. |
+
+### vk microVMs
+
+`vk` is installed on the host, and the hub runs in the namespace that
+manages the VM: `vk exec VM -- COMMAND` from the hub reaches the guest.
+
+To establish an agent in a running VM (`--vk VM`, or `POST /api/vk`), the hub:
+
+1. Copies its own binary: `vk exec VM -- sh -c SCRIPT sh HASH` with the
+   binary on stdin. The script writes
+   `${HOME:-/tmp}/.cache/claude-hub/claude-hub-HASH` (temporary file, then
+   rename) unless it exists, and prints the path. `HASH` is from the binary's
+   SHA-256, so a new build is copied again and an old agent keeps its file.
+2. Launches `vk exec VM -- PATH agent --hub stdio --name NAME [--claude C]`
+   as a stdio agent (same rules as `--launch`: no token, the sessions end
+   with the hub).
+
+The API call returns when the agent is registered, or with the error (the
+stderr of `vk` for the copy). `--user USER` is passed to both `vk exec`.
+The agent name defaults to the VM name; a name in use is refused, so the
+same call starts the agent again after it ended (VM restart).
+
+`claude-hub vk [--hub URL] [--name N] [--user U] [--claude C] VM` sends
+`POST /api/vk`. Without `--hub`, the URL and token come from the hub file;
+with it, the token comes from `CLAUDE_HUB_TOKEN`.
 
 ### HTTP API
 
@@ -158,6 +187,7 @@ be a loopback name or address (protection against DNS rebinding).
 | `POST /api/sessions/{id}/permissions/{request_id}` | `{allow, message}` | 204 |
 | `POST /api/sessions/{id}/interrupt` | | 204 |
 | `POST /api/sessions/{id}/stop` | | 204 |
+| `POST /api/vk` | `{vm, name, user, claude}` | `{agent}`, when the agent in the VM is connected |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. |
 
 SSE is used instead of WebSocket: the server-to-browser stream is the only
@@ -206,7 +236,13 @@ the stream-json protocol.
 9. The session state follows the log: `idle`, `working`, `permission`,
    `disconnected`, `exited`.
 
+10. `claude-hub vk VM` makes the running hub copy the binary into the VM
+    and establish an agent there; errors of `vk` reach the caller. (Tested
+    with a fake `vk` that runs the command locally.)
+
 ## Open questions
+
+- A "add a vk VM" control in the GUI.
 
 - A limit on the size of the logs in the agent's memory, and persistence of
   the logs across an agent restart.
