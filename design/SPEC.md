@@ -119,6 +119,10 @@ not checked.
   `CMD -p --input-format stream-json --output-format stream-json --verbose
   --permission-prompt-tool stdio [--model M] [--permission-mode P]
   [--resume S]` in `cwd`.
+- It also passes `--plugin-dir DIR`: the agent writes its embedded Claude
+  Code plugin (`claude-hub`, with the `render-html` skill) to `DIR`, by
+  default a temporary directory. `--plugin-dir` of the agent sets `DIR`, for
+  a sandbox wrapper that does not show `/tmp` to Claude.
 - Claude's stderr goes to the agent's stderr.
 - With `unix:` or `tcp:`, the agent connects again (with a delay) when the
   connection fails or closes; the sessions continue in the meantime. With
@@ -205,6 +209,35 @@ a `can_use_tool` request, and is answered through the permissions call:
 | `ExitPlanMode` | `{plan}` | `allow` approves the plan; `deny` with a message asks for changes. |
 | Any other tool | The tool input | `allow` (optionally with a changed input) or `deny`. |
 
+### Rendered views
+
+The `render-html` skill tells Claude that the GUI renders a fenced block
+with the info string `hub-html`, in the text of a reply, as a live view
+(HTML, CSS, SVG, JavaScript), and gives the limits below. The block travels
+in the session log like any reply: no new frame type, no file transfer.
+
+The HTML is untrusted (Claude can be led by what it reads). The GUI
+contains it as follows:
+
+| Measure | Effect |
+|---|---|
+| `<iframe sandbox="allow-scripts" srcdoc=...>`, without `allow-same-origin` | The view has an opaque origin. Its scripts cannot reach the GUI page (DOM, variables), nor the cookie and the storage of the hub origin; its own storage APIs fail. No pop-up, modal dialog, form submission, or navigation of the top page. |
+| `<meta>` policy at the start of the view: `default-src 'none'`, inline scripts and styles, `data:`/`blob:` images | No request leaves the view: no `fetch`, no remote script, style, image, font or frame. A session in a sandbox with no network cannot use the browser to send data out. |
+| `Content-Security-Policy: frame-src 'none'` on all hub responses | A view cannot navigate its own frame to a URL (the remaining way out). |
+| The hub cookie is `HttpOnly` and `SameSite=Strict`; the API has no CORS header | Without the measures above, a request from the view to the API would still carry no credentials. |
+| `postMessage` carries only the height; the page uses it only if it is a number, capped at 800 px | The only channel from the view to the page. |
+
+Alternatives, not implemented:
+
+- `sandbox=""` (no script): HTML, CSS and SVG only. A per-hub or per-view
+  switch "allow scripts" is possible.
+- Serve the views from a second origin (another port or host name) with
+  `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; ...`
+  in the HTTP header. Necessary if a view must open in its own tab, where
+  the `iframe` attribute does not protect.
+- Render the view to an image on the server: no code in the browser, no
+  interaction.
+
 SSE is used instead of WebSocket: the server-to-browser stream is the only
 streaming direction, and the Go standard library supports SSE with no
 dependency.
@@ -218,7 +251,8 @@ shows the transcript of the selected session: user and assistant text, tool
 calls, tool results, turn results with cost, and permission prompts with
 Allow/Deny buttons. A question of Claude is a form: one group per question
 with its options (radio buttons, or check boxes for `multiSelect`) and a
-free-text answer. A plan is shown as text with Approve/Reject. A text box sends messages. Interrupt, Stop and Resume
+free-text answer. A plan is shown as text with Approve/Reject. A `hub-html`
+block of a reply is shown as a view (see "Rendered views"), with its source. A text box sends messages. Interrupt, Stop and Resume
 buttons act on the selected session.
 
 ## Rejected alternatives
@@ -258,8 +292,15 @@ the stream-json protocol.
     with a fake `vk` that runs the command locally.)
 11. A question of Claude reaches the API, the session is in the `question`
     state, and the answers (or a refusal) reach Claude.
+12. A session loads the `render-html` skill; a `hub-html` block is rendered
+    in a sandboxed frame that cannot reach the GUI page, the hub's storage
+    and API, or the network. (Automated: plugin files and options, sandbox
+    attributes, policy header. The isolation itself: by hand in a browser.)
 
 ## Open questions
+
+- A message from a view back to the session (for example a form result).
+- A switch to render views without scripts.
 
 - A "add a vk VM" control in the GUI.
 
