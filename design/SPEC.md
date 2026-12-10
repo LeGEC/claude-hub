@@ -35,6 +35,16 @@ A local orchestrator for Claude Code sessions:
   - The host interrupts the current turn with
     `{"type":"control_request","request_id":R,"request":{"subtype":"interrupt"}}`
     on stdin.
+  - The host changes the permission mode of a running Claude with the
+    control request `{"subtype":"set_permission_mode","mode":M}`, and the
+    model with `{"subtype":"set_model","model":M}` (an alias or a full name).
+    Claude answers on stdout with
+    `{"type":"control_response","response":{"subtype":"success","request_id":R,"response":{"mode":M}}}`
+    (or `{"model":FULL_NAME}`), or with `"subtype":"error"` and `error`
+    (for example `bypassPermissions` in a session that was not started with
+    it). A mode change also emits `system/status` with `permissionMode`;
+    `system/init` carries the initial `permissionMode`. `/permissions` is an
+    interactive menu and does not work in `-p` mode.
 - The bwrap wrapper used in the WALLIX dev environment
   (`docker/wabbuilder-bin/claude` in the wab repo) runs Claude in an empty
   network namespace and forwards stdin/stdout. A process inside it cannot
@@ -90,8 +100,10 @@ Because inputs are in the log, the log is a complete transcript, and
 everything else is derived from it: the pending permission prompts (a
 `can_use_tool` request with no later `control_response` or
 `control_cancel_request`), the state of the session, its name (the last
-`session_title_changed`) and its active model (the last main-thread,
-non-synthetic `assistant` model, else the `init` model).
+`session_title_changed`) and its active model (the last of: the `init` model, a main-thread non-synthetic
+`assistant` model, a successful `set_model` answer) and its permission mode
+(the last of: the `init` mode, a `system/status` mode, a successful
+`set_permission_mode` answer).
 
 ### Wire protocol (agent ⇄ hub)
 
@@ -192,11 +204,13 @@ be a loopback name or address (protection against DNS rebinding).
 | Method, path | Body | Result |
 |---|---|---|
 | `GET /api/agents` | | `[{name, host, claude, sessions}]` |
-| `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, pending}]` |
+| `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, permission_mode, pending}]` |
 | `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume, claude}` | `{id}` |
 | `POST /api/sessions/{id}/messages` | `{text}` | 204 |
 | `POST /api/sessions/{id}/permissions/{request_id}` | `{allow, message, updated_input}` | 204 |
 | `POST /api/sessions/{id}/interrupt` | | 204 |
+| `POST /api/sessions/{id}/permission-mode` | `{mode}` | 204; 400 for an unknown mode. Claude's answer is in the log. |
+| `POST /api/sessions/{id}/model` | `{model}` | 204; Claude's answer (full name, or an error) is in the log. |
 | `POST /api/sessions/{id}/stop` | | 204 |
 | `POST /api/vk` | `{vm, name, user, claude}` | `{agent}`, when the agent in the VM is connected |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. |
@@ -284,7 +298,9 @@ the stream-json protocol.
 2. A permission prompt reaches the GUI API, and Allow and Deny reach Claude
    with the correct `control_response`.
 3. Stop kills the Claude process, and the log ends with an `exit` entry.
-   Interrupt sends the `interrupt` control request.
+   Interrupt sends the `interrupt` control request. A model or permission
+   mode change sends its control request, and the session shows the value of
+   Claude's answer.
 4. Agents connect over a unix socket, over TCP, and over stdio (`--launch`).
 5. A wrong agent token is refused. An API call without the token gets 401.
    A non-loopback `Host` header gets 403.
