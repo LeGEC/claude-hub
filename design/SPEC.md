@@ -142,7 +142,8 @@ not checked.
   |---|---|
   | `exited` | The log ends with an `exit` entry. When a launched agent ends, the hub adds this entry itself. |
   | `disconnected` | The agent is not connected. The session can still be alive. |
-  | `permission` | At least one permission prompt is pending. |
+  | `question` | A question of Claude (`can_use_tool` for `AskUserQuestion`) is pending. |
+  | `permission` | At least one other permission prompt is pending. |
   | `working` | A user message was sent and no `result` came after it. |
   | `idle` | Otherwise: Claude waits for a message. |
 
@@ -184,11 +185,25 @@ be a loopback name or address (protection against DNS rebinding).
 | `GET /api/sessions` | | `[{id, agent, cwd, state, claude_session_id, pending}]` |
 | `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume}` | `{id}` |
 | `POST /api/sessions/{id}/messages` | `{text}` | 204 |
-| `POST /api/sessions/{id}/permissions/{request_id}` | `{allow, message}` | 204 |
+| `POST /api/sessions/{id}/permissions/{request_id}` | `{allow, message, updated_input}` | 204 |
 | `POST /api/sessions/{id}/interrupt` | | 204 |
 | `POST /api/sessions/{id}/stop` | | 204 |
 | `POST /api/vk` | `{vm, name, user, claude}` | `{agent}`, when the agent in the VM is connected |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. |
+
+With `allow`, the tool runs with `updated_input`, or with the input of the
+request when `updated_input` is absent.
+
+### Interaction with the user
+
+Everything that Claude needs from the user, apart from messages, arrives as
+a `can_use_tool` request, and is answered through the permissions call:
+
+| Tool | Request input | Answer |
+|---|---|---|
+| `AskUserQuestion` | `{questions: [{question, header, multiSelect, options: [{label, description}]}]}` | `allow`, with `updated_input` = the input plus `answers`: `{question text: label}` (several labels joined with `, `; free text is accepted). `deny` with a message declines. |
+| `ExitPlanMode` | `{plan}` | `allow` approves the plan; `deny` with a message asks for changes. |
+| Any other tool | The tool input | `allow` (optionally with a changed input) or `deny`. |
 
 SSE is used instead of WebSocket: the server-to-browser stream is the only
 streaming direction, and the Go standard library supports SSE with no
@@ -201,7 +216,9 @@ with their state (refreshed every 2 s), so that the sessions that wait for
 the user are visible at a glance, and has a "new session" form. The main pane
 shows the transcript of the selected session: user and assistant text, tool
 calls, tool results, turn results with cost, and permission prompts with
-Allow/Deny buttons. A text box sends messages. Interrupt, Stop and Resume
+Allow/Deny buttons. A question of Claude is a form: one group per question
+with its options (radio buttons, or check boxes for `multiSelect`) and a
+free-text answer. A plan is shown as text with Approve/Reject. A text box sends messages. Interrupt, Stop and Resume
 buttons act on the selected session.
 
 ## Rejected alternatives
@@ -234,11 +251,13 @@ the stream-json protocol.
 8. After a hub restart, the agent connects again, the new hub shows the
    session with its complete log, and the session accepts a new message.
 9. The session state follows the log: `idle`, `working`, `permission`,
-   `disconnected`, `exited`.
+   `question`, `disconnected`, `exited`.
 
 10. `claude-hub vk VM` makes the running hub copy the binary into the VM
     and establish an agent there; errors of `vk` reach the caller. (Tested
     with a fake `vk` that runs the command locally.)
+11. A question of Claude reaches the API, the session is in the `question`
+    state, and the answers (or a refusal) reach Claude.
 
 ## Open questions
 
