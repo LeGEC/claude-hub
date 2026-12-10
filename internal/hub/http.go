@@ -62,6 +62,18 @@ func (h *Hub) Handler() http.Handler {
 		writeErr(w, h.StopSession(r.PathValue("id")))
 	})
 	mux.HandleFunc("GET /api/sessions/{id}/events", h.serveEvents)
+	mux.HandleFunc("POST /api/vk", func(w http.ResponseWriter, r *http.Request) {
+		var o VKOptions
+		if !readJSON(w, r, &o) {
+			return
+		}
+		name, err := h.AddVK(o)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, map[string]string{"agent": name})
+	})
 	return h.guard(mux)
 }
 
@@ -155,6 +167,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, errNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, errInvalid):
+		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, errNotConnected):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:

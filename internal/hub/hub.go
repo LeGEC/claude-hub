@@ -23,6 +23,9 @@ import (
 // Config configures a hub.
 type Config struct {
 	Token string // required from agents (except launched ones) and from HTTP clients
+	// Context ends the agents that the hub starts on an API request (AddVK).
+	// Default: never.
+	Context context.Context
 }
 
 // Hub is the orchestrator state. All state is in memory.
@@ -64,6 +67,9 @@ func newSession(id, agent, cwd string) *session {
 
 // New returns an empty hub.
 func New(cfg Config) *Hub {
+	if cfg.Context == nil {
+		cfg.Context = context.Background()
+	}
 	return &Hub{cfg: cfg, agents: map[string]*agentConn{}, sessions: map[string]*session{}}
 }
 
@@ -86,7 +92,7 @@ func (h *Hub) ServeAgents(ln net.Listener) error {
 			return err
 		}
 		go func() {
-			if err := h.serveAgent(wire.NewConn(c, c, c), "", false); err != nil {
+			if err := h.serveAgent(wire.NewConn(c, c, c), "", false, nil); err != nil {
 				log.Printf("agent %s: %v", c.RemoteAddr(), err)
 			}
 		}()
@@ -96,6 +102,11 @@ func (h *Hub) ServeAgents(ln net.Listener) error {
 // Launch runs cmd as an agent that speaks the wire protocol on its stdin/stdout.
 // The agent is registered as name. It returns when the agent exits or ctx ends.
 func (h *Hub) Launch(ctx context.Context, name string, cmd []string) error {
+	return h.launch(ctx, name, cmd, nil)
+}
+
+// launch is Launch; it calls ready (if not nil) when the agent is registered.
+func (h *Hub) launch(ctx context.Context, name string, cmd []string, ready func()) error {
 	c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
 	c.Stderr = os.Stderr
 	stdin, err := c.StdinPipe()
@@ -109,7 +120,7 @@ func (h *Hub) Launch(ctx context.Context, name string, cmd []string) error {
 	if err := c.Start(); err != nil {
 		return err
 	}
-	err = h.serveAgent(wire.NewConn(stdout, stdin, stdin), name, true)
+	err = h.serveAgent(wire.NewConn(stdout, stdin, stdin), name, true, ready)
 	_ = stdin.Close()
 	if werr := c.Wait(); err == nil {
 		err = werr
@@ -127,8 +138,9 @@ func (h *Hub) Close() {
 }
 
 // serveAgent serves one agent connection. A launched agent (name given) is
-// trusted without a token, and its sessions end with it.
-func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool) error {
+// trusted without a token, and its sessions end with it. ready, if not nil,
+// is called when the agent is registered.
+func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func()) error {
 	defer conn.Close()
 	hello, err := conn.Recv()
 	if err != nil {
@@ -166,6 +178,9 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool) error {
 
 	if err := conn.Send(wire.Frame{Type: wire.Welcome}); err != nil {
 		return err
+	}
+	if ready != nil {
+		ready()
 	}
 	for {
 		f, err := conn.Recv()
@@ -286,6 +301,7 @@ type StartOptions struct {
 
 var (
 	errNotFound     = errors.New("not found")
+	errInvalid      = errors.New("invalid request")
 	errNotConnected = errors.New("the session has exited or its agent is not connected")
 )
 

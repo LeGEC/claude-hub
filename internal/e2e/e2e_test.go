@@ -130,7 +130,9 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{t: t, token: "test-token"}
-	e.hub = hub.New(hub.Config{Token: e.token})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	e.hub = hub.New(hub.Config{Token: e.token, Context: ctx})
 	e.srv = httptest.NewServer(e.hub.Handler())
 	t.Cleanup(e.srv.Close)
 	e.sock = filepath.Join(t.TempDir(), "agents.sock")
@@ -469,6 +471,91 @@ func TestLaunchStdio(t *testing.T) {
 	s.waitFor("echo: over stdio")
 }
 
+// fakeVK is a `vk` that runs "exec [--user U] VM -- COMMAND..." on this
+// machine. The VM "stopped" does not run. The guest's claude-hub is a copy
+// of the test binary, so it needs the cli role.
+const fakeVK = `#!/bin/sh
+[ "$1" = exec ] || { echo "fake vk: unexpected $*" >&2; exit 2; }
+shift
+while [ "$1" != -- ]; do
+	case "$1" in
+	--user) echo "$2" >>"$FAKE_VK_USERS"; shift ;;
+	stopped) echo "vk: stopped is not running" >&2; exit 1 ;;
+	esac
+	shift
+done
+shift
+` + roleEnv + `=cli exec "$@"
+`
+
+// AC10: `claude-hub vk VM` makes the running hub copy the binary into the VM
+// and run an agent there, over the stdio of `vk exec`.
+func TestVK(t *testing.T) {
+	bin, home := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "vk"), []byte(fakeVK), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	users := filepath.Join(bin, "users")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HOME", home)
+	t.Setenv("FAKE_VK_USERS", users)
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	e := newEnv(t)
+	t.Setenv("CLAUDE_HUB_TOKEN", e.token)
+	claude := strings.Join(fakeClaudeCmd(), " ")
+
+	if code := cli.Main([]string{"vk", "--hub", e.srv.URL, "--user", "dev", "--claude", claude, "myvm"}); code != 0 {
+		t.Fatalf("claude-hub vk: exit code %d", code)
+	}
+	e.waitAgent("myvm")
+	id := e.startSession("myvm")
+	s := e.events(id)
+	e.send(id, "in the vm")
+	s.waitFor("echo: in the vm")
+
+	installed, _ := filepath.Glob(filepath.Join(home, ".cache", "claude-hub", "claude-hub-*"))
+	if len(installed) != 1 {
+		t.Errorf("binaries in the guest: %v, want one", installed)
+	}
+	if got, _ := os.ReadFile(users); string(got) != "dev\ndev\n" {
+		t.Errorf("--user passed to vk exec: %q", got)
+	}
+
+	// A second agent in the same VM uses the installed binary.
+	var r struct{ Agent string }
+	e.call("POST", "/api/vk", map[string]any{"vm": "myvm", "name": "second", "claude": claude}, &r)
+	if r.Agent != "second" {
+		t.Errorf("agent %q, want second", r.Agent)
+	}
+	e.waitAgent("second")
+	if again, _ := filepath.Glob(filepath.Join(home, ".cache", "claude-hub", "claude-hub-*")); len(again) != 1 {
+		t.Errorf("binaries in the guest after a second agent: %v", again)
+	}
+
+	// Errors reach the caller: name in use, VM not running, bad VM name.
+	for _, c := range []struct {
+		vm   string
+		code int
+		want string
+	}{
+		{"myvm", 400, "already in use"},
+		{"stopped", 502, "stopped is not running"},
+		{"--tty", 400, "bad VM"},
+		{"", 400, "bad VM"},
+	} {
+		resp := e.request("POST", "/api/vk", map[string]any{"vm": c.vm})
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != c.code || !strings.Contains(b.String(), c.want) {
+			t.Errorf("vm %q: %d %q, want %d %q", c.vm, resp.StatusCode, b.String(), c.code, c.want)
+		}
+	}
+	if code := cli.Main([]string{"vk", "--hub", e.srv.URL, "stopped"}); code != 1 {
+		t.Errorf("claude-hub vk stopped: exit code %d, want 1", code)
+	}
+}
+
 // AC5: wrong agent token refused; the agent does not try again.
 func TestAgentBadToken(t *testing.T) {
 	e := newEnv(t)
@@ -565,7 +652,9 @@ func TestHubRestart(t *testing.T) {
 	e.hub.Close()
 	e.srv.CloseClientConnections() // the open SSE stream would block Close
 	e.srv.Close()
-	e.hub = hub.New(hub.Config{Token: e.token})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	e.hub = hub.New(hub.Config{Token: e.token, Context: ctx})
 	e.srv = httptest.NewServer(e.hub.Handler())
 	t.Cleanup(e.srv.Close)
 	e.listen()

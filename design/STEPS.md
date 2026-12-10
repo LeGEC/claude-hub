@@ -55,3 +55,16 @@
   - interrupt during a tool run and during a long answer: the turn ends in
     about 1 s and the session accepts the next message.
 - Status: done (manual: it needs credentials and costs a few cents).
+
+## 5. Agents in vk microVMs
+
+- Goal: acceptance criterion 10.
+- Done: `internal/hub/vk.go` (`AddVK`: copy of the binary and stdio agent
+  through `vk exec`), `POST /api/vk`, `hub --vk VM`, `claude-hub vk VM`, the
+  hub file in `$XDG_RUNTIME_DIR`.
+- Verified: `TestVK` (e2e, fake `vk` on `PATH`), `TestHubFile`, and a manual
+  run of the built binary with the fake `vk`.
+- **Not verified with the real `vk`**: no VM could be started from the
+  Claude sandbox. Open assumption: `vk exec` passes binary stdin and its end
+  to the guest command.
+- Status: done, real-vk check open.

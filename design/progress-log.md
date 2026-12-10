@@ -35,3 +35,8 @@
   message was sent before claude's `init` line, so the input was entry 1.
 - Real-claude smoke test of restart and interrupt passed. A bare
   `sleep 60` cannot be used for such a test: claude's Bash tool refuses it.
+- vk microVMs (user request): `--vk VM` and `claude-hub vk VM`. The hub
+  copies itself into the guest over the stdin of `vk exec`, then runs the
+  agent over stdio. User: assume `vk` is installed and that the hub is in
+  the namespace that manages the VM. Tests use a fake `vk`; a real VM could
+  not be booted from the sandbox (vk state directory is read-only).

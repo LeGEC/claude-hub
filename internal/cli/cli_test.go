@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 )
@@ -32,5 +33,28 @@ func TestHubRejectsBadOptions(t *testing.T) {
 func TestUsage(t *testing.T) {
 	if Main(nil) != 2 || Main([]string{"nope"}) != 2 {
 		t.Error("usage errors must exit 2")
+	}
+}
+
+// The hub file lets `claude-hub vk` find the hub; a hub does not remove the
+// file of a newer hub.
+func TestHubFile(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	remove1 := writeHubFile(hubInfo{URL: "http://localhost:1", Token: "one"})
+	st, err := os.Stat(hubFilePath())
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("hub file: %v, %v", st, err)
+	}
+	remove2 := writeHubFile(hubInfo{URL: "http://localhost:2", Token: "two"})
+	remove1()
+	if data, _ := os.ReadFile(hubFilePath()); !strings.Contains(string(data), "two") {
+		t.Errorf("hub file after the first hub ended: %q", data)
+	}
+	remove2()
+	if _, err := os.Stat(hubFilePath()); err == nil {
+		t.Error("hub file not removed")
+	}
+	if code := Main([]string{"vk", "myvm"}); code != 1 {
+		t.Errorf("vk with no hub: exit code %d, want 1", code)
 	}
 }

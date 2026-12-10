@@ -28,10 +28,30 @@ starts with `--launch`.
 | On the host | `claude-hub agent --hub unix:$XDG_RUNTIME_DIR/claude-hub.sock --name host` |
 | In bwrap | The same, with `--claude /path/to/sandbox-wrapper` (for the wab repo: `--claude ./claude.sh`). Only Claude is sandboxed. |
 | In a microVM, VM can reach the host | Hub: add `--agents tcp:BRIDGE_IP:8766`. In the VM: `claude-hub agent --hub tcp:BRIDGE_IP:8766 --name vm`. The token crosses this link in clear text: bind to a host-only address. |
-| In a microVM, host can run commands in it | Hub: `--launch 'vm=ssh myvm /path/claude-hub agent --hub stdio'`. No network path from the VM to the host is necessary. |
+| In a vk microVM | Hub: add `--vk VM`. Or, while the hub runs: `claude-hub vk VM`. See below. |
+| In another microVM, host can run commands in it | Hub: `--launch 'vm=ssh myvm /path/claude-hub agent --hub stdio'`. No network path from the VM to the host is necessary. |
+
+### vk microVMs
+
+```bash
+./claude-hub hub --vk myvm            # at startup (repeatable)
+./claude-hub vk myvm                  # later, from the host, while the hub runs
+./claude-hub vk --user dev --name myvm-dev --claude /path/to/claude myvm
+```
+
+The hub copies its own binary into the running VM (to
+`~/.cache/claude-hub/` of the guest user) and runs it there as an agent, both
+through `vk exec VM`. No network path between the VM and the host is
+necessary. `vk` must be in the `PATH` of the hub, and the hub must see the VM
+as `vk exec` does. The hub binary must run in the guest: build it with
+`CGO_ENABLED=0`. Run `claude-hub vk VM` again after the VM restarted.
+
+`claude-hub vk` finds the hub through `$XDG_RUNTIME_DIR/claude-hub.json`,
+which the hub writes (URL and token, mode 0600). With `--hub URL`, it uses
+`CLAUDE_HUB_TOKEN` instead.
 
 An agent that connects with `unix:` or `tcp:` keeps its sessions when the
 hub stops, and connects again when the hub is back. The sessions of a
-launched agent end with the hub.
+launched agent (`--launch`, `--vk`, `claude-hub vk`) end with the hub.
 
 `--claude` and `--launch` commands are split on spaces (no quoting).

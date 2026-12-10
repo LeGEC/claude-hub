@@ -32,7 +32,7 @@ func fakeAgent(t *testing.T, h *Hub, name string, launched bool) (*wire.Conn, er
 			if launched {
 				launchName = name
 			}
-			_ = h.serveAgent(wire.NewConn(b, b, b), launchName, launched)
+			_ = h.serveAgent(wire.NewConn(b, b, b), launchName, launched, nil)
 		}
 	}()
 	a, err := net.Dial("unix", ln.Addr().String())
