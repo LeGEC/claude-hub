@@ -87,8 +87,11 @@ func (h *Hub) Upgrade() (string, error) {
 	log.Printf("upgrade: started build %s (pid %d) from %s", v.UpgradeBuild, cmd.Process.Pid, v.UpgradeFrom)
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
+	h.upMu.Lock()
+	takeover := h.takeover
+	h.upMu.Unlock()
 	select {
-	case <-h.takeover:
+	case <-takeover:
 		return v.UpgradeBuild, nil
 	case err := <-exited:
 		h.upgrading.Store(false)
@@ -102,5 +105,20 @@ func (h *Hub) Upgrade() (string, error) {
 
 // TakeoverBegins tells the hub that a new hub takes over from it.
 func (h *Hub) TakeoverBegins() {
-	h.takeoverOnce.Do(func() { close(h.takeover) })
+	h.upMu.Lock()
+	defer h.upMu.Unlock()
+	select {
+	case <-h.takeover:
+	default:
+		close(h.takeover)
+	}
+}
+
+// TakeoverEnded tells the hub that the new hub failed, and that it serves
+// again: another upgrade is possible.
+func (h *Hub) TakeoverEnded() {
+	h.upMu.Lock()
+	h.takeover = make(chan struct{})
+	h.upMu.Unlock()
+	h.upgrading.Store(false)
 }

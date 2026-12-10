@@ -31,7 +31,12 @@ func TestMain(m *testing.M) {
 	case "fakeclaude":
 		os.Exit(fakeClaude())
 	case "cli":
+		if d, err := time.ParseDuration(os.Getenv("TEST_HANDOFF_READY")); err == nil {
+			cli.HandoffReady = d
+		}
 		os.Exit(cli.Main(os.Args[1:]))
+	case "badhub":
+		os.Exit(badHub())
 	}
 	// Agents that the tests kill leave their temporary plugin directory.
 	tmp, err := os.MkdirTemp("", "claude-hub-e2e-")

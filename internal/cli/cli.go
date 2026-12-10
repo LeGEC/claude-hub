@@ -32,7 +32,7 @@ import (
 
 const usage = `usage:
   claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
-                   [--orphan-timeout D] [--upgrade-from PATH] [--check]
+                   [--orphan-timeout D] [--upgrade-from PATH] [--probation D] [--check]
   claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
                    [--orphan-timeout D] [--state-dir DIR]
   claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] VM
@@ -115,18 +115,35 @@ const (
 	lockWait = 45 * time.Second
 )
 
+// HandoffReady is how long a hub that handed over waits for the new hub's
+// ready message, before it takes the listeners back.
+var HandoffReady = 15 * time.Second
+
+// hubRun is a hub command: its options, and the hub.
+type hubRun struct {
+	httpAddr, control         string
+	agentAddrs, launches, vks []string
+	started                   []string // the agents of the command line, by name
+	token                     string
+	probation                 time.Duration
+	info                      hubInfo // for the hub file; the URL comes with the listener
+	h                         *hub.Hub
+}
+
 func runHub(ctx context.Context, args []string) error {
 	_, _ = build.Hash() // of the file that runs, before a new build replaces it
 	self, _ := os.Executable()
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
-	httpAddr := fs.String("http", "127.0.0.1:8765", "GUI and API listen address")
-	control := fs.String("control", defaultControlPath(), "control socket, for the handoff to a new hub ('' to turn it off)")
+	r := &hubRun{}
+	fs.StringVar(&r.httpAddr, "http", "127.0.0.1:8765", "GUI and API listen address")
+	fs.StringVar(&r.control, "control", defaultControlPath(), "control socket, for the handoff to a new hub ('' to turn it off)")
 	var agentAddrs, launches, vks multiFlag
 	fs.Var(&vks, "vk", "VM: start an agent inside this vk microVM (repeatable)")
 	fs.Var(&agentAddrs, "agents", "agent listener, unix:PATH or tcp:ADDR (repeatable)")
 	fs.Var(&launches, "launch", "NAME=COMMAND: start an agent that speaks on its stdio (repeatable)")
 	orphan := fs.String("orphan-timeout", "", "the --orphan-timeout of the agents started in vk microVMs (default: the agent's)")
 	upgradeFrom := fs.String("upgrade-from", self, "the binary that `claude-hub upgrade` starts in place of this hub")
+	fs.DurationVar(&r.probation, "probation", time.Minute, "after a handoff, how long this hub watches the new hub, to take the service back if it ends")
 	check := fs.Bool("check", false, "check the options, print ok and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -136,13 +153,14 @@ func runHub(ctx context.Context, args []string) error {
 			return fmt.Errorf("bad --orphan-timeout: %v", err)
 		}
 	}
-	started := append([]string{}, vks...) // the agents of the command line, by name
+	r.agentAddrs, r.launches, r.vks = agentAddrs, launches, vks
+	r.started = append([]string{}, vks...)
 	for _, l := range launches {
 		name, command, ok := strings.Cut(l, "=")
 		if !ok || name == "" || strings.TrimSpace(command) == "" {
 			return fmt.Errorf("bad --launch %q: want NAME=COMMAND", l)
 		}
-		started = append(started, name)
+		r.started = append(r.started, name)
 	}
 	for _, a := range agentAddrs {
 		if _, _, err := splitAddr(a); err != nil {
@@ -153,80 +171,126 @@ func runHub(ctx context.Context, args []string) error {
 		fmt.Println("ok")
 		return nil
 	}
-	token := os.Getenv("CLAUDE_HUB_TOKEN")
-	if token == "" {
-		token = readHubFile().Token
+	r.token = os.Getenv("CLAUDE_HUB_TOKEN")
+	if r.token == "" {
+		r.token = readHubFile().Token
 	}
-	if token == "" {
-		token = hub.NewToken()
+	if r.token == "" {
+		r.token = hub.NewToken()
 	}
+	hash, _ := build.Hash()
+	r.info = hubInfo{Token: r.token, PID: os.Getpid(), Build: hash, Binary: self, Args: args}
 
 	// Take over from a running hub, before listening. The startup lock
 	// is held until the control socket accepts, so that two hubs that start
 	// together do not both find no hub.
 	ls := listeners{inherited: map[string]net.Listener{}}
 	unlock := func() {}
-	if *control != "" {
-		u, err := handoff.Lock(*control+".lock", lockWait)
+	defer func() { unlock() }()
+	lock := func() error {
+		if r.control == "" {
+			return nil
+		}
+		u, err := handoff.Lock(r.control+".lock", lockWait)
 		if err != nil {
 			return err
 		}
 		var once sync.Once
 		unlock = func() { once.Do(u) }
-		defer unlock()
-		if err := ls.takeOver(*control, token); err != nil {
+		return nil
+	}
+	if err := lock(); err != nil {
+		return err
+	}
+	var pred *handoff.Takeover // the hub that this one took over from: it watches us
+	if r.control != "" {
+		var err error
+		if pred, err = ls.takeOver(r.control, r.token); err != nil {
 			return err
 		}
 	}
-	defer ls.closeInherited()
+	if pred != nil {
+		defer pred.Release() // an end in order: the old hub must not come back
+	}
 
-	h := hub.New(hub.Config{Token: token, Context: ctx, LaunchedFile: launchedFilePath(), OrphanTimeout: *orphan,
+	r.h = hub.New(hub.Config{Token: r.token, Context: ctx, LaunchedFile: launchedFilePath(), OrphanTimeout: *orphan,
 		UpgradeFrom: *upgradeFrom, Args: args})
+	for first := true; ; first = false {
+		back, err := r.serve(ctx, &ls, pred, first, func() { unlock() })
+		ls.closeInherited()
+		if back == nil {
+			return err
+		}
+		// The hub that took over failed: serve again, on the same sockets.
+		if err := lock(); err != nil {
+			for _, ln := range back {
+				_ = ln.Close()
+			}
+			return err
+		}
+		ls = listeners{inherited: back}
+	}
+}
+
+// serve serves the hub on the listeners of ls, until the hub ends or hands
+// over. pred, if not nil, is the hub that this one took over from. It
+// returns the listeners when the hub handed over and then took them back:
+// the caller serves again.
+func (r *hubRun) serve(ctx context.Context, ls *listeners, pred *handoff.Takeover, first bool, unlock func()) (back map[string]net.Listener, err error) {
+	h := r.h
 	own := map[string]net.Listener{} // the listeners to hand over, by name
-	for _, a := range agentAddrs {
+	defer func() {
+		for _, ln := range own {
+			_ = ln.Close()
+		}
+	}()
+	for _, a := range r.agentAddrs {
 		network, addr, err := splitAddr(a)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		ln, err := ls.listen("agents:"+a, network, addr)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer ln.Close()
 		own["agents:"+a] = ln
 		log.Printf("agents: listening on %s", a)
 		go func() { _ = h.ServeAgents(ln) }()
 	}
-	ln, err := ls.listen("http:"+*httpAddr, "tcp", *httpAddr)
+	ln, err := ls.listen("http:"+r.httpAddr, "tcp", r.httpAddr)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	own["http:"+*httpAddr] = ln
+	own["http:"+r.httpAddr] = ln
 	var ctl *net.UnixListener
-	if *control != "" {
-		l, err := ls.listen(handoff.Control, "unix", *control)
+	if r.control != "" {
+		l, err := ls.listen(handoff.Control, "unix", r.control)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		ctl = l.(*net.UnixListener)
 		defer ctl.Close()
 	}
 	ls.closeInherited() // the ones that this hub does not use
 
-	for _, l := range launches {
-		name, command, _ := strings.Cut(l, "=")
-		go func() {
-			if err := h.Launch(ctx, name, strings.Fields(command)); err != nil && ctx.Err() == nil {
-				log.Printf("launched agent %q: %v", name, err)
-			}
-		}()
-	}
-	for _, vm := range vks {
-		go func() {
-			if _, err := h.AddVK(hub.VKOptions{VM: vm}); err != nil && ctx.Err() == nil {
-				log.Printf("--vk %s: %v", vm, err)
-			}
-		}()
+	var started []string
+	if first {
+		started = r.started
+		for _, l := range r.launches {
+			name, command, _ := strings.Cut(l, "=")
+			go func() {
+				if err := h.Launch(ctx, name, strings.Fields(command)); err != nil && ctx.Err() == nil {
+					log.Printf("launched agent %q: %v", name, err)
+				}
+			}()
+		}
+		for _, vm := range r.vks {
+			go func() {
+				if _, err := h.AddVK(hub.VKOptions{VM: vm}); err != nil && ctx.Err() == nil {
+					log.Printf("--vk %s: %v", vm, err)
+				}
+			}()
+		}
 	}
 	h.RestoreLaunched(ctx, started)
 
@@ -234,16 +298,23 @@ func runHub(ctx context.Context, args []string) error {
 	streams, endStreams := context.WithCancel(ctx)
 	defer endStreams()
 	srv := &http.Server{Handler: h.Handler(), BaseContext: func(net.Listener) context.Context { return streams }}
-	go func() { <-ctx.Done(); _ = srv.Close() }()
+	defer context.AfterFunc(ctx, func() { _ = srv.Close() })()
 
+	type handed struct {
+		succ *handoff.Successor
+		err  error
+	}
 	var handingOver atomic.Bool
-	handedOver := make(chan error, 1)
+	handedOver := make(chan handed, 1)
 	if ctl != nil {
 		go func() {
-			handedOver <- handoff.Serve(ctl, token, func() (map[string]*os.File, error) {
+			succ, err := handoff.Serve(ctl, r.token, func() (map[string]*os.File, error) {
 				log.Printf("handoff: a new hub takes over: handing over the listeners")
 				handingOver.Store(true)
 				h.TakeoverBegins()
+				if pred != nil {
+					pred.Release() // this hub is no longer the one to watch
+				}
 				files := map[string]*os.File{}
 				var errs []error
 				for name, l := range own {
@@ -262,28 +333,48 @@ func runHub(ctx context.Context, args []string) error {
 				_ = srv.Shutdown(dctx)
 				h.Close() // the agents connect again, to the new hub
 			})
+			handedOver <- handed{succ, err}
 		}()
 	}
 	unlock() // the control socket accepts: the next hub can take over
 
-	hash, _ := build.Hash()
-	removeHubFile := writeHubFile(hubInfo{URL: "http://" + guiHost(ln.Addr()), Token: token,
-		PID: os.Getpid(), Build: hash, Binary: self, Args: args})
-	fmt.Fprintf(os.Stderr, "claude-hub: GUI at http://%s/?token=%s\n", guiHost(ln.Addr()), token)
+	info := r.info
+	info.URL = "http://" + guiHost(ln.Addr())
+	removeHubFile := writeHubFile(info)
+	fmt.Fprintf(os.Stderr, "claude-hub: GUI at http://%s/?token=%s\n", guiHost(ln.Addr()), r.token)
+	if pred != nil {
+		if err := pred.Ready(); err != nil {
+			log.Printf("handoff: ready not sent to the old hub: %v", err)
+		}
+	}
 	err = srv.Serve(ln)
 	if handingOver.Load() {
 		// The new hub owns the listeners and rewrites the hub file.
-		if err := <-handedOver; err != nil {
-			return fmt.Errorf("handoff: %w", err)
+		res := <-handedOver
+		if res.succ == nil {
+			return nil, fmt.Errorf("handoff: %w", res.err)
 		}
-		log.Printf("handoff: done")
-		return nil
+		// A signal ends the watch: this hub exits.
+		defer context.AfterFunc(ctx, res.succ.Close)()
+		werr := res.succ.Watch(HandoffReady, r.probation)
+		if werr == nil || ctx.Err() != nil {
+			res.succ.Close()
+			log.Printf("handoff: done")
+			return nil, nil
+		}
+		log.Printf("handoff: %v: this hub takes the listeners back", werr)
+		back, err := res.succ.TakeBack(staleGrace)
+		if err != nil {
+			return nil, fmt.Errorf("handoff: take the listeners back: %w", err)
+		}
+		h.TakeoverEnded()
+		return back, nil
 	}
 	removeHubFile()
 	if !errors.Is(err, http.ErrServerClosed) {
-		return err
+		return nil, err
 	}
-	return nil
+	return nil, nil
 }
 
 // listeners creates the hub's listeners, from the ones inherited from the
@@ -294,8 +385,9 @@ type listeners struct {
 }
 
 // takeOver takes the listeners of the hub on the control socket, after it
-// drained, or kills it if it does not answer.
-func (ls *listeners) takeOver(control, token string) error {
+// drained, or kills it if it does not answer. It returns the takeover when
+// a hub handed over: that hub watches the connection.
+func (ls *listeners) takeOver(control, token string) (*handoff.Takeover, error) {
 	t, err := handoff.Request(control, token, handoffAnswer)
 	var stale *handoff.StaleError
 	switch {
@@ -305,17 +397,18 @@ func (ls *listeners) takeOver(control, token string) error {
 			log.Printf("handoff: %v; serving anyway", err)
 		}
 		ls.inherited = t.Listeners
+		return t, nil
 	case errors.Is(err, handoff.ErrNoHub):
 	case errors.As(err, &stale):
 		log.Printf("handoff: %v on %s: forced takeover", stale, control)
 		stale.Kill(staleGrace)
 		ls.forced = true
 	case errors.Is(err, handoff.ErrRefused):
-		return fmt.Errorf("a hub runs on %s and %v (set CLAUDE_HUB_TOKEN to its token)", control, err)
+		return nil, fmt.Errorf("a hub runs on %s and %v (set CLAUDE_HUB_TOKEN to its token)", control, err)
 	default:
-		return fmt.Errorf("take over the running hub: %w", err)
+		return nil, fmt.Errorf("take over the running hub: %w", err)
 	}
-	return nil
+	return nil, nil
 }
 
 // listen returns the inherited listener name, or a new one.

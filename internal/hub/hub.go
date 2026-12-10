@@ -50,12 +50,11 @@ type Hub struct {
 	order    []string   // session ids in creation order
 	fileMu   sync.Mutex // guards the launched-agents file
 
-	upMu         sync.Mutex  // guards upStat and upHash
-	upStat       os.FileInfo // the upgrade file when it was hashed
-	upHash       string
-	upgrading    atomic.Bool
-	takeover     chan struct{} // closed when a new hub takes over
-	takeoverOnce sync.Once
+	upMu      sync.Mutex  // guards upStat, upHash and takeover
+	upStat    os.FileInfo // the upgrade file when it was hashed
+	upHash    string
+	upgrading atomic.Bool
+	takeover  chan struct{} // closed when a new hub takes over; guarded by upMu
 }
 
 type agentConn struct {

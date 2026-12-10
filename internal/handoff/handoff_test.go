@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,6 +21,14 @@ func listenUnix(t *testing.T, path string) *net.UnixListener {
 	return ln.(*net.UnixListener)
 }
 
+// The watch of the tests: short, and the listeners that a failed watch
+// took back go to takenBack.
+var (
+	watchReady     = 300 * time.Millisecond
+	watchProbation = 300 * time.Millisecond
+	takenBack      = make(chan map[string]net.Listener, 16) // room for a test that fails
+)
+
 // serve runs Serve on a control socket, handing over the given listeners.
 // drained receives a value when drain runs; Serve's result goes to the
 // returned channel.
@@ -27,7 +36,7 @@ func serve(t *testing.T, ctl *net.UnixListener, own map[string]net.Listener, dra
 	t.Helper()
 	res := make(chan error, 1)
 	go func() {
-		res <- Serve(ctl, "tok", func() (map[string]*os.File, error) {
+		s, err := Serve(ctl, "tok", func() (map[string]*os.File, error) {
 			files := map[string]*os.File{}
 			for name, ln := range own {
 				f, err := Release(ln)
@@ -38,6 +47,14 @@ func serve(t *testing.T, ctl *net.UnixListener, own map[string]net.Listener, dra
 			}
 			return files, nil
 		}, func() { drained <- struct{}{} })
+		if s != nil {
+			if err = s.Watch(watchReady, watchProbation); err == nil {
+				s.Close()
+			} else if back, berr := s.TakeBack(time.Second); berr == nil {
+				takenBack <- back
+			}
+		}
+		res <- err
 	}()
 	return res
 }
@@ -76,6 +93,10 @@ func TestHandoff(t *testing.T) {
 	if err := tk.Wait(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
+	if err := tk.Ready(); err != nil {
+		t.Fatal(err)
+	}
+	tk.Release()
 	if err := <-res; err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
@@ -126,6 +147,10 @@ func TestBadToken(t *testing.T) {
 	if err := tk.Wait(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
+	if err := tk.Ready(); err != nil {
+		t.Fatal(err)
+	}
+	tk.Release()
 	if err := <-res; err != nil {
 		t.Fatal(err)
 	}
@@ -163,4 +188,111 @@ func TestStale(t *testing.T) {
 		t.Fatalf("peer = pid %d uid %d, want this process", stale.PID, stale.UID)
 	}
 	stale.Kill(time.Millisecond) // must return without signalling us
+}
+
+// rawTakeover plays a new hub on the control socket: it sends the request
+// line, and reads the listeners and done.
+func rawTakeover(t *testing.T, path, request string) *net.UnixConn {
+	t.Helper()
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := c.(*net.UnixConn)
+	t.Cleanup(func() { conn.Close() })
+	if _, err := conn.Write([]byte(request + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	line, fds, rest, err := readWithFiles(conn)
+	closeAll(fds)
+	if err != nil || !strings.Contains(string(line), "listeners") {
+		t.Fatalf("answer %q, %v", line, err)
+	}
+	if !strings.Contains(string(rest), "done") {
+		buf := make([]byte, 100)
+		n, _ := conn.Read(buf)
+		if !strings.Contains(string(buf[:n]), "done") {
+			t.Fatalf("no done: %q", buf[:n])
+		}
+	}
+	return conn
+}
+
+// AC24, AC25: the old hub takes the listeners back from a new hub that
+// sends no ready, or that ends without release; it exits after release, at
+// the end of the probation, and (AC26) for a request with no version.
+func TestWatch(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		request  string
+		act      func(conn *net.UnixConn)
+		takeBack bool
+	}{
+		{"no version", `{"op":"takeover","token":"tok"}`, func(conn *net.UnixConn) { conn.Close() }, false},
+		{"closed before ready", `{"op":"takeover","token":"tok","version":2}`, func(conn *net.UnixConn) { conn.Close() }, true},
+		{"silent", `{"op":"takeover","token":"tok","version":2}`, func(conn *net.UnixConn) {}, true},
+		{"closed in the probation", `{"op":"takeover","token":"tok","version":2}`, func(conn *net.UnixConn) {
+			_, _ = conn.Write([]byte(`{"op":"ready"}` + "\n"))
+			conn.Close()
+		}, true},
+		{"release", `{"op":"takeover","token":"tok","version":2}`, func(conn *net.UnixConn) {
+			_, _ = conn.Write([]byte(`{"op":"ready"}` + "\n" + `{"op":"release"}` + "\n"))
+			conn.Close()
+		}, false},
+		{"probation over", `{"op":"takeover","token":"tok","version":2}`, func(conn *net.UnixConn) {
+			_, _ = conn.Write([]byte(`{"op":"ready"}` + "\n"))
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctlPath := filepath.Join(dir, "ctl")
+			tcp, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := tcp.Addr().String()
+			res := serve(t, listenUnix(t, ctlPath), map[string]net.Listener{"http": tcp}, make(chan struct{}, 1))
+			c.act(rawTakeover(t, ctlPath, c.request))
+			err = <-res
+			if !c.takeBack {
+				if err != nil {
+					t.Fatalf("watch: %v", err)
+				}
+				if conn, err := net.Dial("tcp", addr); err == nil {
+					conn.Close()
+					t.Error("the old hub still holds the listener")
+				}
+				return
+			}
+			if !errors.Is(err, ErrSuccessorFailed) {
+				t.Fatalf("watch: %v, want ErrSuccessorFailed", err)
+			}
+			back := <-takenBack
+			defer func() {
+				for _, ln := range back {
+					ln.Close()
+				}
+			}()
+			if back["http"] == nil || back[Control] == nil {
+				t.Fatalf("listeners taken back: %v", back)
+			}
+			// The same sockets: a client of the old address is accepted.
+			client, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			got, err := back["http"].Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got.Close()
+			if c, err := net.Dial("unix", ctlPath); err != nil {
+				t.Errorf("control socket after the take back: %v", err)
+			} else {
+				c.Close()
+			}
+		})
+	}
 }

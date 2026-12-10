@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -21,10 +22,11 @@ import (
 const Control = "control"
 
 type message struct {
-	Op    string   `json:"op,omitempty"`
-	Token string   `json:"token,omitempty"`
-	Names []string `json:"names,omitempty"`
-	Error string   `json:"error,omitempty"`
+	Op      string   `json:"op,omitempty"`
+	Token   string   `json:"token,omitempty"`
+	Version int      `json:"version,omitempty"` // takeover: 2 if the new hub sends ready
+	Names   []string `json:"names,omitempty"`
+	Error   string   `json:"error,omitempty"`
 }
 
 var (
@@ -48,6 +50,7 @@ type Takeover struct {
 	Listeners map[string]net.Listener // by name; the caller closes the unused ones
 	conn      *net.UnixConn
 	r         *bufio.Reader
+	release   sync.Once
 }
 
 // Request asks the hub on the control socket path to hand over its
@@ -69,7 +72,7 @@ func Request(path, token string, timeout time.Duration) (*Takeover, error) {
 	pid, uid := peer(conn)
 	stale := func() error { _ = conn.Close(); return &StaleError{PID: pid, UID: uid} }
 	_ = conn.SetDeadline(time.Now().Add(timeout))
-	if err := json.NewEncoder(conn).Encode(message{Op: "takeover", Token: token}); err != nil {
+	if err := json.NewEncoder(conn).Encode(message{Op: "takeover", Token: token, Version: 2}); err != nil {
 		return nil, stale()
 	}
 	line, fds, rest, err := readWithFiles(conn)
@@ -108,10 +111,11 @@ func Request(path, token string, timeout time.Duration) (*Takeover, error) {
 	return t, nil
 }
 
-// Wait waits, at most timeout, until the old hub has drained.
+// Wait waits, at most timeout, until the old hub has drained. The
+// connection stays open: the old hub watches it (see Ready and Release).
 func (t *Takeover) Wait(timeout time.Duration) error {
-	defer t.conn.Close()
 	_ = t.conn.SetDeadline(time.Now().Add(timeout))
+	defer t.conn.SetDeadline(time.Time{})
 	line, err := t.r.ReadBytes('\n')
 	if err != nil {
 		return fmt.Errorf("waiting for the old hub: %w", err)
@@ -121,6 +125,22 @@ func (t *Takeover) Wait(timeout time.Duration) error {
 		return fmt.Errorf("waiting for the old hub: unexpected %q", line)
 	}
 	return nil
+}
+
+// Ready tells the old hub that this hub serves. From then on, the old hub
+// takes the listeners back if the connection closes without Release.
+func (t *Takeover) Ready() error {
+	return json.NewEncoder(t.conn).Encode(message{Op: "ready"})
+}
+
+// Release tells the old hub that this hub ends in order, and closes the
+// connection. It does nothing the second time.
+func (t *Takeover) Release() {
+	t.release.Do(func() {
+		_ = t.conn.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = json.NewEncoder(t.conn).Encode(message{Op: "release"})
+		_ = t.conn.Close()
+	})
 }
 
 // Close closes the connection and all the inherited listeners.
@@ -188,66 +208,168 @@ func Release(ln net.Listener) (*os.File, error) {
 	return f, err
 }
 
+// Successor is the new hub, after it got the listeners: the old hub
+// watches it, and can take the listeners back. See "Rollback" in
+// design/SPEC.md.
+type Successor struct {
+	conn     *net.UnixConn
+	r        *bufio.Reader
+	files    map[string]*os.File // duplicates of the listeners, by name
+	pid, uid int                 // the new hub's process
+	watched  bool                // the new hub sends ready
+	failed   error               // the listeners or done did not reach it
+}
+
+// ErrSuccessorFailed means that the new hub did not serve, or ended
+// without a release message.
+var ErrSuccessorFailed = errors.New("the new hub failed")
+
+// read reads the next message of the new hub, at most timeout.
+func (s *Successor) read(timeout time.Duration) (string, error) {
+	_ = s.conn.SetReadDeadline(time.Now().Add(timeout))
+	line, err := s.r.ReadBytes('\n')
+	if err != nil {
+		return "", err
+	}
+	var m message
+	if err := json.Unmarshal(line, &m); err != nil {
+		return "", err
+	}
+	return m.Op, nil
+}
+
+// Watch waits for the new hub's ready message, at most ready, then watches
+// it for the probation. It returns nil when the old hub can exit: the
+// probation ended, the new hub sent release, or the new hub is of a build
+// that sends no ready. It returns ErrSuccessorFailed (wrapped) when the
+// old hub must take the listeners back.
+func (s *Successor) Watch(ready, probation time.Duration) error {
+	if s.failed != nil {
+		return fmt.Errorf("%w: %v", ErrSuccessorFailed, s.failed)
+	}
+	if !s.watched {
+		return nil
+	}
+	switch op, err := s.read(ready); {
+	case err != nil:
+		return fmt.Errorf("%w: no ready message: %v", ErrSuccessorFailed, err)
+	case op == "release":
+		return nil
+	case op != "ready":
+		return fmt.Errorf("%w: unexpected message %q", ErrSuccessorFailed, op)
+	}
+	if probation <= 0 {
+		return nil
+	}
+	op, err := s.read(probation)
+	var ne net.Error
+	switch {
+	case err == nil && op == "release", errors.As(err, &ne) && ne.Timeout():
+		return nil
+	case err != nil:
+		return fmt.Errorf("%w: it ended during the probation: %v", ErrSuccessorFailed, err)
+	}
+	return fmt.Errorf("%w: unexpected message %q", ErrSuccessorFailed, op)
+}
+
+// TakeBack ends the new hub if it still runs (SIGTERM, then SIGKILL after
+// grace), and returns the listeners, made again from the duplicates.
+func (s *Successor) TakeBack(grace time.Duration) (map[string]net.Listener, error) {
+	defer s.Close()
+	kill(s.pid, s.uid, grace)
+	back := map[string]net.Listener{}
+	for name, f := range s.files {
+		ln, err := net.FileListener(f) // a duplicate
+		if err != nil {
+			for _, l := range back {
+				_ = l.Close()
+			}
+			return nil, fmt.Errorf("listener %s: %w", name, err)
+		}
+		back[name] = ln
+	}
+	return back, nil
+}
+
+// Close closes the connection and the duplicates of the listeners.
+func (s *Successor) Close() {
+	_ = s.conn.Close()
+	for _, f := range s.files {
+		_ = f.Close()
+	}
+}
+
 // Serve answers takeover requests on the control listener until it is
 // closed, or until one takeover is done. For a request with the right token,
 // it calls handover, which stops the other listeners and returns their
 // sockets by name (see Release); Serve adds the control socket, sends them,
-// calls drain, then tells the new hub that it can serve. It returns nil
-// after a takeover, else the error that stopped it.
-func Serve(ln *net.UnixListener, token string, handover func() (map[string]*os.File, error), drain func()) error {
+// calls drain, then tells the new hub that it can serve. It returns the
+// successor after a takeover (the caller watches it, then closes it), else
+// the error that stopped it.
+func Serve(ln *net.UnixListener, token string, handover func() (map[string]*os.File, error), drain func()) (*Successor, error) {
 	for {
 		conn, err := ln.AcceptUnix()
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if done, err := serveOne(ln, conn, token, handover, drain); done {
-			return err
+		if s, err := serveOne(ln, conn, token, handover, drain); s != nil || err != nil {
+			return s, err
 		}
 	}
 }
 
-func serveOne(ln *net.UnixListener, conn *net.UnixConn, token string, handover func() (map[string]*os.File, error), drain func()) (done bool, err error) {
-	defer conn.Close()
+// serveOne serves one request. It returns nil, nil for a request that it
+// refused: the hub continues.
+func serveOne(ln *net.UnixListener, conn *net.UnixConn, token string, handover func() (map[string]*os.File, error), drain func()) (*Successor, error) {
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	r := bufio.NewReader(conn)
+	line, err := r.ReadBytes('\n')
 	if err != nil {
-		return false, nil
+		_ = conn.Close()
+		return nil, nil
 	}
 	var m message
 	if json.Unmarshal(line, &m) != nil || m.Op != "takeover" {
 		_ = json.NewEncoder(conn).Encode(message{Error: "unknown request"})
-		return false, nil
+		_ = conn.Close()
+		return nil, nil
 	}
 	if subtle.ConstantTimeCompare([]byte(m.Token), []byte(token)) != 1 {
 		_ = json.NewEncoder(conn).Encode(message{Error: "bad token"})
-		return false, nil
+		_ = conn.Close()
+		return nil, nil
 	}
 
-	// From here on, the listeners are gone: this hub drains and ends,
-	// whether the new hub gets them or not.
+	// From here on, the listeners are released: this hub drains, then
+	// exits or takes them back from the duplicates.
 	files, err := handover()
 	if ctl, cerr := Release(ln); cerr == nil {
 		files[Control] = ctl
 	} else if err == nil {
 		err = cerr
 	}
+	if err != nil { // a listener has no duplicate: nothing to take back
+		for _, f := range files {
+			_ = f.Close()
+		}
+		_ = conn.Close()
+		drain()
+		return nil, err
+	}
+	s := &Successor{conn: conn, r: r, files: files, watched: m.Version >= 2}
+	s.pid, s.uid = peer(conn)
 	var names []string
 	var fds []int
 	for name, f := range files {
 		names = append(names, name)
 		fds = append(fds, int(f.Fd()))
 	}
-	if err == nil {
-		data, _ := json.Marshal(message{Op: "listeners", Names: names})
-		_, _, err = conn.WriteMsgUnix(append(data, '\n'), syscall.UnixRights(fds...), nil)
-	}
-	for _, f := range files {
-		_ = f.Close()
-	}
+	data, _ := json.Marshal(message{Op: "listeners", Names: names})
+	_, _, s.failed = conn.WriteMsgUnix(append(data, '\n'), syscall.UnixRights(fds...), nil)
 	drain()
 	_ = conn.SetDeadline(time.Time{})
-	if err == nil {
-		err = json.NewEncoder(conn).Encode(message{Op: "done"})
+	if s.failed == nil {
+		s.failed = json.NewEncoder(conn).Encode(message{Op: "done"})
 	}
-	return true, err
+	return s, nil
 }
