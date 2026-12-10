@@ -147,3 +147,14 @@
 - Not verified: the GUI in a browser across a handoff (the event stream
   reconnects and skips the entries it has, as after a hub restart).
 - Status: done.
+
+## 10. Detached agents
+
+- Goal: acceptance criteria 18–21: the sessions of a launched agent survive
+  a handoff, a restart and a crash of the hub.
+- Path: `agent --hub stdio` attaches to a daemon on a unix socket in the
+  agent's state directory, and starts it if needed; the hub keeps the list
+  of the agents that it started in `$XDG_RUNTIME_DIR` and starts them again;
+  `shutdown` frame and orphan delay to end a daemon; protocol version in
+  `hello`.
+- Status: planned.

@@ -112,7 +112,7 @@ frames are multiplexed by session id.
 
 | Frame `type` | Direction | Fields | Meaning |
 |---|---|---|---|
-| `hello` | agent → hub | `agent`, `token`, `host`, `claude` | First frame. `claude`: the agent's default command. |
+| `hello` | agent → hub | `agent`, `token`, `host`, `claude`, `version`, `build` | First frame. `claude`: the agent's default command. `version`: the protocol version of the agent (see below). `build`: a hash of the agent's binary. |
 | `welcome` | hub → agent | | Token accepted. |
 | `error` | hub → agent | `error` | Connection refused (bad token, name in use). The agent exits. |
 | `session` | agent → hub | `session`, `cwd`, `model`, `permission_mode` | After `welcome`: announces a session that the agent already has. |
@@ -120,12 +120,25 @@ frames are multiplexed by session id.
 | `input` | hub → agent | `session`, `data` | One stream-json line for Claude's stdin. |
 | `stop` | hub → agent | `session` | Kill the Claude process. |
 | `event` | agent → hub | `session`, `seq`, `src`, `data` | One log entry. |
+| `shutdown` | hub → agent | | Kill the Claude processes and exit. Version 2. |
 
 After `welcome`, the agent announces each of its sessions and sends its
 complete log again. The hub ignores the entries it already has (by `seq`).
 
 In stdio mode (`--launch`) the hub started the agent itself, so the token is
 not checked.
+
+**Versions.** The protocol changes only by addition: a new frame type or a
+new field. A receiver ignores the frame types and the fields that it does
+not know, so a hub and an agent of different builds work together. `version`
+in `hello` tells the hub which frames the agent understands; an agent that
+sends none has version 1. The hub refuses an operation that needs a frame
+that the agent does not know, with an error that names both versions.
+
+| Version | Adds |
+|---|---|
+| 1 | `hello` to `event`. |
+| 2 | `version` and `build` in `hello`; `shutdown`. |
 
 ### Agent
 
@@ -144,8 +157,44 @@ not checked.
 - Claude's stderr goes to the agent's stderr.
 - With `unix:` or `tcp:`, the agent connects again (with a delay) when the
   connection fails or closes; the sessions continue in the meantime. With
-  `stdio`, the end of the stream ends the agent and its sessions.
+  `stdio`, the hub connects again: see "Detached agent".
 - The logs stay in the agent's memory until it exits.
+- `--orphan-timeout D`: an agent that has had no hub connection for `D`
+  kills its sessions and exits. `0` means never. Default: 30 minutes with
+  `stdio`, never with `unix:` or `tcp:`.
+
+### Detached agent
+
+With `--hub stdio`, only the hub side can create the byte stream (the pipes
+of `vk exec`, of `ssh`, of a sandbox wrapper), and the agent cannot connect
+out. So that the sessions survive the hub, the agent does not live on that
+stream:
+
+- The **daemon** owns the sessions. It runs in its own session (`setsid`),
+  with no terminal, and listens on a unix socket next to it:
+  `DIR/agent-NAME.sock` (mode 0600, in a directory of mode 0700). `DIR` is
+  `--state-dir`, by default `claude-hub` in the user cache directory
+  (`~/.cache/claude-hub`). Its stderr, and Claude's, go to
+  `DIR/agent-NAME.log`.
+- `claude-hub agent --hub stdio` is the **attach** process. It connects to
+  the socket. If no daemon answers, it starts one (the same command line
+  plus `--daemon`) and waits for the socket. A lock file
+  (`DIR/agent-NAME.lock`) makes two attach processes start one daemon. Then
+  it copies bytes between its stdio and the socket, until one side ends.
+- When the stream ends, the attach process exits and the daemon stays. A
+  new attach gets `hello`, the sessions and their logs, as after any
+  reconnection. The hub's protocol does not change.
+- The daemon serves one connection: a new attach replaces the current one
+  (the hub that held it is stale, or is draining).
+- The daemon ends on a `shutdown` frame, after the orphan delay, or on
+  `SIGTERM`.
+
+The socket is private to the user, as the stdio stream was: no token.
+
+A wrapper that kills its process tree when its command ends (bwrap with
+`--unshare-pid` or `--die-with-parent`) also kills the daemon: there, the
+sessions still end with the stream. Whether `vk exec` and the guest agent
+leave the daemon alive is not verified (see STEPS).
 
 ### Hub
 
@@ -157,12 +206,23 @@ not checked.
   else from the hub file, else generated at startup. The hub prints the GUI URL with the token, and
   writes `{url, token}` to `$XDG_RUNTIME_DIR/claude-hub.json` (mode 0600;
   removed at exit, except after a handoff) so that a command on the host finds the running hub.
+- `--orphan-timeout D` is passed to the agents that the hub starts in vk
+  microVMs.
 - State is in memory: the connected agents, and a copy of each session log.
+- The **launched-agents file**, `$XDG_RUNTIME_DIR/claude-hub.launched.json`
+  (mode 0600), lists the agents that the hub started: the name and either
+  the command (`--launch`) or the vk options (`--vk`, `POST /api/vk`). The
+  hub adds an entry when it starts an agent, and removes it when the start
+  fails or when the agent is stopped (`DELETE /api/agents/NAME`). The file
+  stays when the hub exits. At startup, a hub starts the agents of its
+  command line, then the other agents of the file: each one attaches to its
+  daemon, and the sessions come back. So a handoff, a restart and a crash
+  of the hub keep the sessions of the launched agents.
 - The state of a session is derived:
 
   | State | Condition |
   |---|---|
-  | `exited` | The log ends with an `exit` entry. When a launched agent ends, the hub adds this entry itself. |
+  | `exited` | The log ends with an `exit` entry. |
   | `disconnected` | The agent is not connected. The session can still be alive. |
   | `question` | A question of Claude (`can_use_tool` for `AskUserQuestion`) is pending. |
   | `permission` | At least one other permission prompt is pending. |
@@ -181,17 +241,21 @@ To establish an agent in a running VM (`--vk VM`, or `POST /api/vk`), the hub:
    `${HOME:-/tmp}/.cache/claude-hub/claude-hub-HASH` (temporary file, then
    rename) unless it exists, and prints the path. `HASH` is from the binary's
    SHA-256, so a new build is copied again and an old agent keeps its file.
-2. Launches `vk exec VM -- PATH agent --hub stdio --name NAME [--claude C]`
-   as a stdio agent (same rules as `--launch`: no token, the sessions end
-   with the hub).
+2. Launches
+   `vk exec VM -- PATH agent --hub stdio --name NAME [--claude C] [--orphan-timeout D]`
+   as a stdio agent (same rules as `--launch`: no token). The daemon in the
+   guest keeps the sessions when the hub goes away.
 
 The API call returns when the agent is registered, or with the error (the
 stderr of `vk` for the copy). `--user USER` is passed to both `vk exec`.
 The agent name defaults to the VM name; a name in use is refused, so the
-same call starts the agent again after it ended (VM restart).
+same call attaches again after the stream ended, and starts a new daemon
+after a VM restart.
 
-`claude-hub vk [--hub URL] [--name N] [--user U] [--claude C] VM` sends
-`POST /api/vk`. Without `--hub`, the URL and token come from the hub file;
+`claude-hub vk [--hub URL] [--name N] [--user U] [--claude C]
+[--orphan-timeout D] VM` sends `POST /api/vk`. `claude-hub vk --stop
+[--name N] VM` sends `DELETE /api/agents/NAME`: the agent kills its sessions
+and exits, and the hub forgets it. Without `--hub`, the URL and token come from the hub file;
 with it, the token comes from `CLAUDE_HUB_TOKEN`.
 
 ### Hub handoff
@@ -235,9 +299,9 @@ The running hub, on a takeover with the right token:
    removed.
 2. Sends the descriptors.
 3. Drains: it ends its event streams, waits for the other HTTP requests in
-   progress (at most 10 s), then closes its agent connections. The agents
-   that it launched (`--launch`, `--vk`, `POST /api/vk`) end with it, with
-   their sessions.
+   progress (at most 10 s), then closes its agent connections. For an agent
+   that it launched (`--launch`, `--vk`, `POST /api/vk`), this ends the
+   attach process; the daemon keeps the sessions.
 4. Sends `done`, leaves the hub file to the new hub, and exits with status 0.
 
 The new hub, at startup, connects to the control socket and sends a
@@ -281,8 +345,10 @@ token, the GUI cookie stays valid, and the agents connect again. The hub
 file and the control socket are both private to the user: whoever can read
 the token can already control the hub.
 
-Not handed over: the launched agents (their stdio pipes belong to the old
-process), and the hub's copy of the logs (the agents send them again).
+Not handed over: the streams of the launched agents (the pipes belong to
+the old process; the new hub starts the agents of the launched-agents file
+again, and each one attaches to its daemon), and the hub's copy of the logs
+(the agents send them again).
 
 ### HTTP API
 
@@ -293,7 +359,8 @@ be a loopback name or address (protection against DNS rebinding).
 
 | Method, path | Body | Result |
 |---|---|---|
-| `GET /api/agents` | | `[{name, host, claude, sessions}]` |
+| `GET /api/agents` | | `[{name, host, claude, sessions, version, build, launched}]` |
+| `DELETE /api/agents/{name}` | | 204: the agent got `shutdown` and is removed from the launched-agents file. 404 if it is neither connected nor in the file; 409 if its version is below 2. |
 | `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, permission_mode, pending}]` |
 | `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume, claude}` | `{id}` |
 | `POST /api/sessions/{id}/messages` | `{text}` | 204 |
@@ -302,7 +369,7 @@ be a loopback name or address (protection against DNS rebinding).
 | `POST /api/sessions/{id}/permission-mode` | `{mode}` | 204; 400 for an unknown mode. Claude's answer is in the log. |
 | `POST /api/sessions/{id}/model` | `{model}` | 204; Claude's answer (full name, or an error) is in the log. |
 | `POST /api/sessions/{id}/stop` | | 204 |
-| `POST /api/vk` | `{vm, name, user, claude}` | `{agent}`, when the agent in the VM is connected |
+| `POST /api/vk` | `{vm, name, user, claude, orphan_timeout}` | `{agent}`, when the agent in the VM is connected |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. |
 
 With `allow`, the tool runs with `updated_input`, or with the input of the
@@ -427,6 +494,18 @@ the stream-json protocol.
     file was removed and replaced does not take a lock that protects
     nothing.
 
+18. The sessions of a launched agent survive the hub: after a handoff, and
+    after a hub that was killed, the next hub attaches to the agent again
+    (from the launched-agents file, with no `--launch` option) and the
+    session continues with its complete log.
+19. A second attach replaces the first. Two attach processes that start
+    together start one daemon.
+20. An agent with no hub connection for the orphan delay kills its Claude
+    processes and exits. An agent that connects in time stays.
+21. `claude-hub vk --stop` ends the agent and its sessions, and the next
+    hub does not start it again. A version 1 agent is not sent `shutdown`:
+    the call fails with 409.
+
 ## Open questions
 
 - A message from a view back to the session (for example a form result).
@@ -437,7 +516,8 @@ the stream-json protocol.
 - A limit on the size of the logs in the agent's memory, and persistence of
   the logs across an agent restart.
 - "Always allow" answers (`permission_suggestions` of the request).
-- Restart of a launched agent that ended.
+- A launched agent whose stream ends while the hub runs (VM restart) is
+  not started again by itself: `claude-hub vk VM` does it.
 - A limit on the directories that an agent accepts.
 - The `claude` field of a session lets a holder of the hub token run any
   command as the agent's user. An agent option to accept only a list of
