@@ -38,3 +38,10 @@
 - `kill(pid, 0)` succeeds on a zombie: after killing a child of another
   process, do not wait for it to disappear; wait for the resource (the TCP
   port) instead.
+- A unix socket file cannot be locked: `open` fails with `ENXIO`, and
+  `flock` on an `O_PATH` descriptor fails with `EBADF`. Lock a separate
+  file.
+- `flock` locks belong to the open file description: two `open`+`flock` in
+  one process exclude each other, which lets unit tests play two processes.
+- A test that runs `runHub` must set `XDG_RUNTIME_DIR` to a temporary
+  directory, else it talks to the developer's running hub.

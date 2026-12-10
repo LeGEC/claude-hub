@@ -73,7 +73,8 @@ again and the GUI keeps working on the same URL. The two hubs meet on
 to turn it off, for example for a second, independent hub). The new hub needs
 the token of the running one: `CLAUDE_HUB_TOKEN`, or, when it is unset, the
 token of the hub file. A hub that does not answer within 2 s is killed and
-replaced. The launched agents end with the old hub; the new hub starts its
+replaced. Hubs that start at the same time take turns through a lock on
+`claude-hub.ctl.lock`: the last one takes over from the first. The launched agents end with the old hub; the new hub starts its
 own `--launch` and `--vk` agents.
 
 `--claude` and `--launch` commands are split on spaces (no quoting).

@@ -110,8 +110,9 @@
 
 ## 9. Hub handoff
 
-- Goal: acceptance criteria 14–16: a new hub takes over the listeners of a
-  running hub with no failed connection, and replaces a stale one.
+- Goal: acceptance criteria 14–17: a new hub takes over the listeners of a
+  running hub with no failed connection, and replaces a stale one; hubs
+  that start together do not destroy each other's sockets.
 - Done: `internal/handoff` (control-socket protocol: takeover request with
   the token, listeners passed with `SCM_RIGHTS`, `done` after the drain;
   `Release` duplicates a listener's socket and closes it without removing a
@@ -134,6 +135,15 @@
     `TestHubStaleControlSocket`, `TestHubForcedTakeover` (a hub stopped with
     `SIGSTOP` is killed, its port is taken).
   - `go test -race -count=5 ./...` passes; macOS cross-build passes.
+- Startup lock (`handoff.Lock`): `flock` on `CONTROL.lock`, with the inode
+  check (a file removed while waiting means "beaten to the race": open
+  again); held from before the probe until the control socket accepts. The
+  hub checks all its options before it takes the lock.
+  - Verified: `TestLockExcludesAndNamesHolder`, `TestLockBeatenToTheRace`
+    (fails with the inode check disabled); e2e `TestHubsStartTogether`
+    (failed 15 of 20 runs without the lock, passes 20 of 20 with it) and
+    `TestHubStartsDuringHandoff` (with the lock released early, the third
+    hub kills the draining second hub as stale).
 - Not verified: the GUI in a browser across a handoff (the event stream
   reconnects and skips the entries it has, as after a hub restart).
 - Status: done.

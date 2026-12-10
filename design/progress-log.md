@@ -68,3 +68,16 @@
 - A stopped (`SIGSTOP`) hub ignores `SIGTERM` until it continues, so the
   forced path needs the `SIGKILL` after the grace delay; the e2e test
   covers it.
+- Startup race (user request): two hubs that start together could both
+  find no hub, then remove each other's socket files. New e2e test
+  `TestHubsStartTogether` failed 15 of 20 runs (both hubs left running, or
+  one exited 1). User's design: a lock with an inode check. A unix socket
+  file cannot be locked (`open`: ENXIO; `flock` on `O_PATH`: EBADF), so the
+  lock is a separate `CONTROL.lock` file. Found while placing the release:
+  during a takeover the new hub does not accept on the control socket until
+  the old hub drained, so a third hub would kill it as stale. The lock is
+  held until the control socket accepts; `TestHubStartsDuringHandoff`
+  shows the kill when the lock is released early.
+- `TestHubRejectsBadOptions` ran the hub with the real `XDG_RUNTIME_DIR`:
+  on a developer machine, it would probe the running hub. It now uses a
+  temporary directory, and the hub checks `--agents` before the lock.

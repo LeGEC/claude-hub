@@ -19,6 +19,7 @@ func TestSplitAddr(t *testing.T) {
 }
 
 func TestHubRejectsBadOptions(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir()) // the options are checked before the control socket is used
 	for _, args := range [][]string{
 		{"--launch", "noequals", "--http", "127.0.0.1:0"},
 		{"--launch", "name=", "--http", "127.0.0.1:0"},

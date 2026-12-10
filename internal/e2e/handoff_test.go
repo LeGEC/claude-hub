@@ -216,3 +216,75 @@ func TestHubForcedTakeover(t *testing.T) {
 	e := &env{t: t, token: "tok", base: url}
 	e.call("GET", "/api/agents", nil, nil)
 }
+
+// Two hubs that start at the same time do not destroy each other's
+// sockets: one takes over from the other, and the survivor answers on the
+// control socket and on the agent socket.
+func TestHubsStartTogether(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "agents.sock")
+	args := []string{"--http", "127.0.0.1:0", "--agents", "unix:" + sock}
+	hubs := []*hubProc{startHub(t, dir, "tok", args...), startHub(t, dir, "tok", args...)}
+
+	var survivor *hubProc
+	select {
+	case <-hubs[0].exited:
+		survivor = hubs[1]
+	case <-hubs[1].exited:
+		survivor = hubs[0]
+	case <-time.After(15 * time.Second):
+		t.Fatal("both hubs still run: no takeover")
+	}
+	for _, h := range hubs {
+		if h != survivor && h.exitErr != nil {
+			t.Fatalf("the replaced hub: %v", h.exitErr)
+		}
+	}
+	e := &env{t: t, token: "tok", base: survivor.waitServing()}
+	e.startAgentProcess("box", "unix:"+sock)
+	if c, err := net.Dial("unix", filepath.Join(dir, "claude-hub.ctl")); err != nil {
+		t.Fatalf("control socket: %v", err)
+	} else {
+		c.Close()
+	}
+}
+
+// A third hub that starts while a handoff drains waits for the startup
+// lock, then takes over from the second hub, which is not killed.
+func TestHubStartsDuringHandoff(t *testing.T) {
+	dir := t.TempDir()
+	args := []string{"--http", "127.0.0.1:0"}
+	a := startHub(t, dir, "tok", args...)
+	e := &env{t: t, token: "tok", base: a.waitServing()}
+
+	// A request in progress holds A's drain, so B waits for done.
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest("POST", e.base+"/api/sessions", pr)
+	req.ContentLength = 2
+	req.Header.Set("Authorization", "Bearer tok")
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	if _, err := pw.Write([]byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	b := startHub(t, dir, "tok", args...)
+	a.waitLine("handing over")
+	c := startHub(t, dir, "tok", args...)
+	time.Sleep(3 * time.Second) // longer than the 2 s answer timeout
+	_, _ = pw.Write([]byte("}"))
+	pw.Close()
+
+	if err := a.waitExit(); err != nil {
+		t.Fatalf("first hub: %v", err)
+	}
+	if err := b.waitExit(); err != nil {
+		t.Fatalf("second hub (killed as stale?): %v", err)
+	}
+	if url := c.waitServing(); url != e.base {
+		t.Fatalf("third hub serves %s, want %s", url, e.base)
+	}
+	e.call("GET", "/api/agents", nil, nil)
+}

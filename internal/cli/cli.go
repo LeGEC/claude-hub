@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -91,6 +92,9 @@ const (
 	handoffDrain  = 10 * time.Second // HTTP requests in progress
 	staleGrace    = 2 * time.Second  // between SIGTERM and SIGKILL of a stale hub
 	portRelease   = 5 * time.Second  // a killed hub's TCP port becomes free
+	// lockWait is the longest wait for the startup lock: more than the
+	// longest takeover (handoffDone, or a forced takeover).
+	lockWait = 45 * time.Second
 )
 
 func runHub(ctx context.Context, args []string) error {
@@ -109,6 +113,11 @@ func runHub(ctx context.Context, args []string) error {
 			return fmt.Errorf("bad --launch %q: want NAME=COMMAND", l)
 		}
 	}
+	for _, a := range agentAddrs {
+		if _, _, err := splitAddr(a); err != nil {
+			return err
+		}
+	}
 	token := os.Getenv("CLAUDE_HUB_TOKEN")
 	if token == "" {
 		token = readHubFile().Token
@@ -117,9 +126,19 @@ func runHub(ctx context.Context, args []string) error {
 		token = hub.NewToken()
 	}
 
-	// Take over from a running hub, before listening.
+	// Take over from a running hub, before listening. The startup lock
+	// is held until the control socket accepts, so that two hubs that start
+	// together do not both find no hub.
 	ls := listeners{inherited: map[string]net.Listener{}}
+	unlock := func() {}
 	if *control != "" {
+		u, err := handoff.Lock(*control+".lock", lockWait)
+		if err != nil {
+			return err
+		}
+		var once sync.Once
+		unlock = func() { once.Do(u) }
+		defer unlock()
 		if err := ls.takeOver(*control, token); err != nil {
 			return err
 		}
@@ -207,6 +226,7 @@ func runHub(ctx context.Context, args []string) error {
 			})
 		}()
 	}
+	unlock() // the control socket accepts: the next hub can take over
 
 	removeHubFile := writeHubFile(hubInfo{URL: "http://" + guiHost(ln.Addr()), Token: token})
 	fmt.Fprintf(os.Stderr, "claude-hub: GUI at http://%s/?token=%s\n", guiHost(ln.Addr()), token)
