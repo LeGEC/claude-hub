@@ -8,7 +8,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"claude-hub/internal/build"
 	"claude-hub/internal/cli"
@@ -177,8 +176,7 @@ func TestDetachedAgentUpgrade(t *testing.T) {
 		t.Errorf("daemon log:\n%s", logText)
 	}
 	var pids [2]int
-	for i, line := range strings.Split(strings.TrimSpace(string(logText)), "\n") {
-		_ = i
+	for _, line := range strings.Split(strings.TrimSpace(string(logText)), "\n") {
 		if j := strings.Index(line, "(pid "); j >= 0 && strings.Contains(line, "listening on") {
 			var pid int
 			_, _ = fmt.Sscanf(line[j:], "(pid %d)", &pid)
@@ -300,5 +298,4 @@ func TestLogsOutliveAgent(t *testing.T) {
 	s = e2.events(id)
 	e2.send(id, "no files")
 	s.waitFor("echo: no files")
-	_ = time.Second
 }

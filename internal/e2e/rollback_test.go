@@ -123,6 +123,22 @@ func TestRollbackInProbation(t *testing.T) {
 	servesAgain(t, a, e, id)
 }
 
+// After a take back, the hub attaches again to the agents that it launched.
+func TestRollbackRestoresLaunched(t *testing.T) {
+	dir := t.TempDir()
+	script, _ := launchScript(t, "box")
+	a := startHub(t, dir, "tok", "--http", "127.0.0.1:0", "--probation", "30s", "--launch", "box="+script)
+	e := &env{t: t, token: "tok", base: a.waitServing()}
+	e.waitAgent("box")
+	id := e.startSession("box")
+	s := e.events(id)
+	s.waitFor(`"subtype":"init"`)
+	e.send(id, "before")
+	s.waitFor("echo: before")
+	startBadHub(t, dir, "ready-die")
+	servesAgain(t, a, e, id)
+}
+
 // AC25: after release, the old hub exits and does not serve again.
 func TestReleaseEndsOldHub(t *testing.T) {
 	a, _, _, dir := rollbackHub(t, "30s")

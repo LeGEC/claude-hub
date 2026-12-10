@@ -80,19 +80,7 @@ func dupFD(f interface {
 // id. ln is the daemon's listener, or nil. It returns only if it fails;
 // then the agent continues as before.
 func (a *Agent) reexec(ln net.Listener) error {
-	// Stop the readers of claude's output: each one returns at its next
-	// read, with an incomplete line in s.partial. A reader whose claude
-	// ended meanwhile logs the exit, and that session is exited.
-	a.mu.Lock()
-	a.parking = true
-	for _, s := range a.sessions {
-		if s.stdout != nil && !s.exited {
-			_ = s.stdout.SetReadDeadline(time.Now())
-		}
-	}
-	a.mu.Unlock()
-	a.wg.Wait()
-
+	a.park()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	path := a.upgradeTo
@@ -141,6 +129,28 @@ func (a *Agent) reexec(ln net.Listener) error {
 	if file != "" {
 		_ = os.Remove(file)
 	}
+	a.unparkLocked()
+	return fmt.Errorf("upgrade to %s failed, the agent continues: %w", path, err)
+}
+
+// park stops the readers of claude's output, and returns when they have:
+// each one ends at its next read, with an incomplete line in s.partial. A
+// reader whose claude ended meanwhile logs the exit, and that session is
+// exited.
+func (a *Agent) park() {
+	a.mu.Lock()
+	a.parking = true
+	for _, s := range a.sessions {
+		if s.stdout != nil && !s.exited {
+			_ = s.stdout.SetReadDeadline(time.Now())
+		}
+	}
+	a.mu.Unlock()
+	a.wg.Wait()
+}
+
+// unparkLocked starts the readers again, after park. a.mu must be held.
+func (a *Agent) unparkLocked() {
 	a.parking = false
 	for id, s := range a.sessions {
 		if s.stdout != nil && !s.exited {
@@ -149,7 +159,6 @@ func (a *Agent) reexec(ln net.Listener) error {
 			go a.relay(id, s)
 		}
 	}
-	return fmt.Errorf("upgrade to %s failed, the agent continues: %w", path, err)
 }
 
 func writeState(st state) (string, error) {
