@@ -28,8 +28,9 @@ A local orchestrator for Claude Code sessions:
     `{"type":"control_response","response":{"subtype":"success","request_id":R,"response":{"behavior":"allow","updatedInput":I}}}`
     (or `{"behavior":"deny","message":M}`) on stdin. Without this option,
     a tool call that needs approval is denied.
-  - `--replay-user-messages` echoes the user messages back on stdout, so the
-    output stream is a complete transcript.
+  - The host interrupts the current turn with
+    `{"type":"control_request","request_id":R,"request":{"subtype":"interrupt"}}`
+    on stdin.
 - The bwrap wrapper used in the WALLIX dev environment
   (`docker/wabbuilder-bin/claude` in the wab repo) runs Claude in an empty
   network namespace and forwards stdin/stdout. A process inside it cannot
@@ -65,6 +66,26 @@ A local orchestrator for Claude Code sessions:
 | bwrap | Agent on the host, `--claude` set to the sandbox wrapper. Claude is sandboxed, the agent is not. The stream-json protocol passes through the wrapper unchanged. Alternative: the hub starts the agent inside bwrap with `--launch` (stdio), or the hub unix socket is bound into the sandbox. |
 | microVM | Agent inside the VM. Either it connects out to the hub (`--hub tcp:HOST:PORT`), or the hub starts it through a command that forwards stdio (`--launch vm='ssh vm claude-hub agent --hub stdio'`, or the VM tool's exec command). |
 
+### Ownership of the session state
+
+The **agent** owns the sessions: the Claude processes and, for each session,
+an append-only log. The hub is a cache of these logs. A hub restart, or a
+broken connection, does not stop a session.
+
+Each log entry has a sequence number (from 1, per session), a source and the
+data:
+
+| `src` | Data |
+|---|---|
+| `claude` | One stream-json line from Claude's stdout. A line that is not JSON becomes `{"type":"agent_text","text":...}`. |
+| `input` | One stream-json line written to Claude's stdin (user message, `control_response`, interrupt). |
+| `agent` | `{"type":"exit","code":N,"error":E}`: the Claude process ended, or did not start. Always the last entry. |
+
+Because inputs are in the log, the log is a complete transcript, and
+everything else is derived from it: the pending permission prompts (a
+`can_use_tool` request with no later `control_response` or
+`control_cancel_request`), and the state of the session.
+
 ### Wire protocol (agent ⇄ hub)
 
 Newline-delimited JSON frames over any byte stream. One connection per agent;
@@ -72,20 +93,20 @@ frames are multiplexed by session id.
 
 | Frame `type` | Direction | Fields | Meaning |
 |---|---|---|---|
-| `hello` | agent → hub | `agent`, `token`, `host` | First frame. The hub closes the connection if the token is wrong. |
+| `hello` | agent → hub | `agent`, `token`, `host` | First frame. |
 | `welcome` | hub → agent | | Token accepted. |
+| `error` | hub → agent | `error` | Connection refused (bad token, name in use). The agent exits. |
+| `session` | agent → hub | `session`, `cwd`, `model`, `permission_mode` | After `welcome`: announces a session that the agent already has. |
 | `start` | hub → agent | `session`, `cwd`, `model`, `permission_mode`, `resume` | Start a Claude process. |
 | `input` | hub → agent | `session`, `data` | One stream-json line for Claude's stdin. |
 | `stop` | hub → agent | `session` | Kill the Claude process. |
-| `event` | agent → hub | `session`, `data` | One stream-json line from Claude's stdout. |
-| `exit` | agent → hub | `session`, `code`, `error` | The Claude process ended (or did not start). |
+| `event` | agent → hub | `session`, `seq`, `src`, `data` | One log entry. |
+
+After `welcome`, the agent announces each of its sessions and sends its
+complete log again. The hub ignores the entries it already has (by `seq`).
 
 In stdio mode (`--launch`) the hub started the agent itself, so the token is
 not checked.
-
-When the connection to the hub closes, the agent kills its Claude processes
-and exits. A session can continue later with `resume` (Claude's own
-`--resume <session_id>`).
 
 ### Agent
 
@@ -95,10 +116,13 @@ and exits. A session can continue later with `resume` (Claude's own
   spaces. It can be a sandbox wrapper.
 - For each `start`, it runs
   `CMD -p --input-format stream-json --output-format stream-json --verbose
-  --permission-prompt-tool stdio --replay-user-messages [--model M]
-  [--permission-mode P] [--resume S]` in `cwd`.
-- It forwards each stdout line as an `event` frame and each `input` frame to
-  stdin. Claude's stderr goes to the agent's stderr.
+  --permission-prompt-tool stdio [--model M] [--permission-mode P]
+  [--resume S]` in `cwd`.
+- Claude's stderr goes to the agent's stderr.
+- With `unix:` or `tcp:`, the agent connects again (with a delay) when the
+  connection fails or closes; the sessions continue in the meantime. With
+  `stdio`, the end of the stream ends the agent and its sessions.
+- The logs stay in the agent's memory until it exits.
 
 ### Hub
 
@@ -107,11 +131,16 @@ and exits. A session can continue later with `resume` (Claude's own
   wire protocol on its stdin/stdout.
 - `--http ADDR` (default `127.0.0.1:8765`), token from `CLAUDE_HUB_TOKEN` or
   generated at startup. The hub prints the GUI URL with the token.
-- State is in memory. Each session keeps its log of events. Each entry has a
-  sequence number, a source (`claude` or `hub`) and the data. Hub entries are
-  `exit` and `permission_answer`.
-- The hub remembers each pending `can_use_tool` request, so that the answer
-  can carry `updatedInput`.
+- State is in memory: the connected agents, and a copy of each session log.
+- The state of a session is derived:
+
+  | State | Condition |
+  |---|---|
+  | `exited` | The log ends with an `exit` entry. When a launched agent ends, the hub adds this entry itself. |
+  | `disconnected` | The agent is not connected. The session can still be alive. |
+  | `permission` | At least one permission prompt is pending. |
+  | `working` | A user message was sent and no `result` came after it. |
+  | `idle` | Otherwise: Claude waits for a message. |
 
 ### HTTP API
 
@@ -123,10 +152,11 @@ be a loopback name or address (protection against DNS rebinding).
 | Method, path | Body | Result |
 |---|---|---|
 | `GET /api/agents` | | `[{name, host, sessions}]` |
-| `GET /api/sessions` | | `[{id, agent, cwd, status, claude_session_id}]` |
+| `GET /api/sessions` | | `[{id, agent, cwd, state, claude_session_id, pending}]` |
 | `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume}` | `{id}` |
 | `POST /api/sessions/{id}/messages` | `{text}` | 204 |
 | `POST /api/sessions/{id}/permissions/{request_id}` | `{allow, message}` | 204 |
+| `POST /api/sessions/{id}/interrupt` | | 204 |
 | `POST /api/sessions/{id}/stop` | | 204 |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. |
 
@@ -137,10 +167,12 @@ dependency.
 ### GUI
 
 `index.html` + `app.js` + `style.css`. A side bar lists agents and sessions
-(refreshed every 2 s) and has a "new session" form. The main pane shows the
-transcript of the selected session: user and assistant text, tool calls,
-tool results, turn results with cost, and permission prompts with Allow/Deny
-buttons. A text box sends messages.
+with their state (refreshed every 2 s), so that the sessions that wait for
+the user are visible at a glance, and has a "new session" form. The main pane
+shows the transcript of the selected session: user and assistant text, tool
+calls, tool results, turn results with cost, and permission prompts with
+Allow/Deny buttons. A text box sends messages. Interrupt, Stop and Resume
+buttons act on the selected session.
 
 ## Rejected alternatives
 
@@ -148,6 +180,10 @@ buttons. A text box sends messages.
   view of messages and permission prompts.
 - **The hub connects to the agents**: agents in a sandbox or a VM are often
   not reachable. The agent connects out, or the hub runs it over stdio.
+- **The hub owns the logs**: a hub restart would lose them, and a second
+  mechanism would be necessary to find the sessions that are still alive.
+- **`--replay-user-messages`**: the agent logs the inputs itself, which also
+  covers the time when Claude has not yet read them.
 
 ## Acceptance criteria
 
@@ -159,15 +195,23 @@ the stream-json protocol.
 2. A permission prompt reaches the GUI API, and Allow and Deny reach Claude
    with the correct `control_response`.
 3. Stop kills the Claude process, and the log ends with an `exit` entry.
+   Interrupt sends the `interrupt` control request.
 4. Agents connect over a unix socket, over TCP, and over stdio (`--launch`).
 5. A wrong agent token is refused. An API call without the token gets 401.
    A non-loopback `Host` header gets 403.
 6. The agent runs Claude through a wrapper command (`--claude`).
 7. The GUI is served, and `app.js` has valid syntax.
+8. After a hub restart, the agent connects again, the new hub shows the
+   session with its complete log, and the session accepts a new message.
+9. The session state follows the log: `idle`, `working`, `permission`,
+   `disconnected`, `exited`.
 
 ## Open questions
 
-- Persistence of the session logs across hub restarts (now: memory only;
-  Claude's own `--resume` restores the conversation).
-- Agent reconnection without loss of running sessions.
-- Interrupt of a running turn (`control_request` subtype `interrupt`).
+- A limit on the size of the logs in the agent's memory, and persistence of
+  the logs across an agent restart.
+- "Always allow" answers (`permission_suggestions` of the request).
+- Restart of a launched agent that ended.
+- A limit on the directories that an agent accepts.
+- The TCP listener sends the token in clear text: use it only on a
+  host-only network (for example the bridge of a microVM).

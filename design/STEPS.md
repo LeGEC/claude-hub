@@ -37,3 +37,11 @@
   API, file created, reply, stop. Then `--launch` (stdio agent) with
   `resume`: the resumed session remembers the first one.
 - Status: done (manual; costs a few API cents, so it is not an automated test).
+
+## 4. Agent-owned sessions, reconnection, state, interrupt
+
+- Goal: a hub restart does not stop the sessions (acceptance criteria 8
+  and 9); interrupt of a turn (criterion 3).
+- Path: the agent keeps the logs (both directions) and connects again; the
+  hub becomes a cache and derives pending prompts and state from the log.
+- Status: planned.
