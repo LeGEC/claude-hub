@@ -68,7 +68,7 @@ header { padding: 10px 16px; border-bottom: 1px solid var(--border); background:
 .question .q-text { font-weight: 600; margin-bottom: 4px; white-space: pre-wrap; }
 .question label { display: block; padding: 2px 0; cursor: pointer; }
 .question label input { margin-right: 6px; }
-.question input.other { width: 100%; margin-top: 4px; padding: 4px; font: inherit; }
+.question textarea.other { display: block; width: 100%; margin-top: 4px; padding: 4px; font: inherit; line-height: 1.45; resize: none; overflow-y: auto; max-height: calc(5 * 1.45em + 10px); }
 .view { background: var(--surface); border: 1px solid var(--asst-border); white-space: normal; }
 .view iframe { display: block; width: 100%; height: 150px; border: 0; }
 .plan { white-space: pre-wrap; margin-top: 4px; padding: 6px 8px; background: var(--surface); border-radius: 6px; max-height: 400px; overflow: auto; }

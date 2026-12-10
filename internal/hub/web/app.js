@@ -398,6 +398,12 @@ function renderPermission(requestId, req) {
   addRequest(requestId, card, plan ? "Claude proposes a plan (see below)" : `Permission requested: ${req.display_name || req.tool_name} (see below)`);
 }
 
+// Fits a textarea to its text; the CSS max-height caps it (then it scrolls).
+function autoGrow(t) {
+  t.style.height = "auto";
+  t.style.height = `${t.scrollHeight + t.offsetHeight - t.clientHeight}px`;
+}
+
 // A question of Claude (the AskUserQuestion tool). The answer is the tool
 // input with one more field: answers, {question text: chosen label(s) or text}.
 function renderQuestion(requestId, req) {
@@ -417,14 +423,18 @@ function renderQuestion(requestId, req) {
       label.append(el("span", "", o.label));
       if (o.description) label.append(el("span", "muted", ` — ${o.description}`));
     }
-    const other = set.appendChild(el("input", "other"));
+    const other = set.appendChild(el("textarea", "other"));
     other.name = `other${i}`;
+    other.rows = 1;
     other.placeholder = options.length ? "Other answer" : "Answer";
+    other.addEventListener("input", () => autoGrow(other));
     if (!q.multiSelect) { // a typed answer replaces the selected option
-      other.oninput = () => {
+      other.addEventListener("input", () => {
         if (other.value.trim()) for (const b of set.querySelectorAll("input[type=radio]")) b.checked = false;
+      });
+      set.onchange = (ev) => {
+        if (ev.target.type === "radio") { other.value = ""; autoGrow(other); }
       };
-      set.onchange = (ev) => { if (ev.target.type === "radio") other.value = ""; };
     }
   });
   const buttons = card.appendChild(el("div", "buttons"));
@@ -461,7 +471,7 @@ function markAnswered(requestId, text) {
   if (!card) return;
   permissionCards.delete(requestId);
   card.classList.add("answered");
-  for (const c of card.querySelectorAll("input")) c.disabled = true;
+  for (const c of card.querySelectorAll("input, textarea")) c.disabled = true;
   card.querySelector(".buttons").replaceChildren(el("em", "", text));
   const mark = requestMarks.get(requestId);
   requestMarks.delete(requestId);
