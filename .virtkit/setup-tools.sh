@@ -5,11 +5,13 @@
 # - task: the WALLIX task-rs fork (https://github.com/wallix/task-rs), a Rust
 #   rewrite of https://taskfile.dev/, drop-in compatible with Taskfile.yml.
 # - pnpm: the standalone build, which manages Node.js and the global packages.
-# - Node.js and Claude Code, installed with pnpm (not Debian's node).
+# - Node.js, installed with pnpm (not Debian's node), for the tests of the GUI.
+#
+# Claude Code is not in the image: the VM runs the host's binary, mounted
+# read-only (see config.toml).
 #
 # PINS: every version, and the SHA256 of every archive that this script
-# downloads itself. pnpm checks Node.js against the nodejs.org SHASUMS256
-# and Claude Code against the registry integrity.
+# downloads itself. pnpm checks Node.js against the nodejs.org SHASUMS256.
 #
 # To bump task-rs: update TASK_VERSION, then take TASK_SHA256 from
 #   https://github.com/wallix/task-rs/releases/download/v${TASK_VERSION}/task-linux-x86_64.sha256
@@ -23,7 +25,6 @@ PNPM_VERSION=12.28.0
 PNPM_SHA256=1ff4db79e0b3d029189e7c1ae8e23e7de1ea0136f180e7e87fcbb283af1e0ee4
 
 NODE_VERSION=26.15.0
-CLAUDE_CODE_VERSION=2.1.337
 
 # ---------------------------------------------------------------------------
 
@@ -53,15 +54,13 @@ mkdir -p /opt/pnpm
 tar --no-same-owner -C /opt/pnpm -xzf "$tmp/pnpm.tar.gz"
 ln -sf /opt/pnpm/pnpm /usr/local/bin/pnpm
 
-# Node.js and Claude Code, global under $PNPM_HOME (set by the Dockerfile).
-# The store is only needed during the build.
-store="$tmp/pnpm-store"
+# Node.js, global under $PNPM_HOME (set by the Dockerfile). The store stays
+# in the image: pnpm installs the global packages as symlinks into it, so a
+# store in $tmp leaves node dangling.
+store=/opt/pnpm-store
 pnpm --store-dir "$store" runtime set node "$NODE_VERSION" --global --yes
-# pnpm runs no install script by default; Claude Code's postinstall puts its
-# native binary in place, so allow that one package.
-pnpm --store-dir "$store" add --global --allow-build=@anthropic-ai/claude-code \
-	"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
+# The checks run after the cleanup, so a tool that needs $tmp fails here.
+rm -rf "$tmp"
 node --version
-claude --version
 task --version

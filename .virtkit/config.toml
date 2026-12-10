@@ -51,6 +51,18 @@ source = "~/.claude.json"
 to = "/home/dev/.claude.json"
 optional = true
 
+# Claude Code: the host's binary, read-only, on the guest's PATH. The
+# hub's agents in the VM run it (`claude`, their default). The source is the
+# native installer's link; a host with Claude elsewhere sets it in
+# .virtkit/local.toml:
+#   [dev.mounts.claude-bin]
+#   source = "/path/to/claude"
+# The VM keeps the version it booted with: restart it after a host update.
+[dev.mounts.claude-bin]
+source = "~/.local/bin/claude"
+to = "/usr/local/bin/claude"
+read-only = true
+
 # Git identity for commits made in the VM.
 [dev.mounts.gitconfig]
 source = "~/.gitconfig"

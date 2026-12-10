@@ -1,6 +1,7 @@
 # The claude-hub development environment: Go (with cgo, for -race), task
-# (task-rs), git, pnpm, Node.js and Claude Code. `vk dev` builds and boots it;
-# see config.toml. The tool versions and hashes are in setup-tools.sh.
+# (task-rs), git, pnpm and Node.js. `vk dev` builds and boots it; see
+# config.toml, which also mounts the host's Claude Code binary. The tool
+# versions and hashes are in setup-tools.sh.
 FROM golang:1.27.4-trixie AS dev
 
 ARG DEVUSER_UID=1000
@@ -12,7 +13,7 @@ RUN apt-get update \
       python3 sudo xz-utils \
  && rm -rf /var/lib/apt/lists/*
 
-# pnpm puts Node.js and the global packages (claude) here, outside /home/dev
+# pnpm puts Node.js and the global packages here, outside /home/dev
 # so that the mounts on the home directory do not hide them.
 ENV PNPM_HOME=/opt/pnpm-home
 ENV PATH=$PNPM_HOME/bin:$PNPM_HOME:$PATH
