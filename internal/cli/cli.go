@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"claude-hub/internal/agent"
+	"claude-hub/internal/build"
 	"claude-hub/internal/handoff"
 	"claude-hub/internal/hub"
 	"claude-hub/internal/wire"
@@ -31,11 +32,13 @@ import (
 
 const usage = `usage:
   claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
-                   [--orphan-timeout D]
+                   [--orphan-timeout D] [--upgrade-from PATH] [--check]
   claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
                    [--orphan-timeout D] [--state-dir DIR]
   claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] VM
   claude-hub vk    [--hub URL] [--name NAME] --stop VM
+  claude-hub upgrade [--hub URL]
+  claude-hub version
 
 The token comes from CLAUDE_HUB_TOKEN. The hub takes the one of the hub file
 ($XDG_RUNTIME_DIR/claude-hub.json), or generates one, if it is unset.
@@ -46,6 +49,9 @@ socket (default $XDG_RUNTIME_DIR/claude-hub.ctl), if it has its token.
 An agent with "--hub stdio" keeps its sessions in a daemon, which outlives
 the hub: the next hub attaches to it again. "vk --stop" ends it, and so
 does --orphan-timeout (default 30m with stdio) with no hub.
+"upgrade" asks the running hub to start the binary of its --upgrade-from
+(default: its own path, for a build in place) with its own options; the new
+hub takes over. "hub --check" only checks the options.
 `
 
 // Main runs the command line and returns the exit code.
@@ -64,6 +70,11 @@ func Main(args []string) int {
 		err = runAgent(ctx, args[1:])
 	case "vk":
 		err = runVK(ctx, args[1:])
+	case "upgrade":
+		err = runUpgrade(ctx, args[1:])
+	case "version":
+		hash, _ := build.Hash()
+		fmt.Printf("claude-hub build %s protocol %d\n", hash, wire.Version)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2
@@ -105,6 +116,8 @@ const (
 )
 
 func runHub(ctx context.Context, args []string) error {
+	_, _ = build.Hash() // of the file that runs, before a new build replaces it
+	self, _ := os.Executable()
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
 	httpAddr := fs.String("http", "127.0.0.1:8765", "GUI and API listen address")
 	control := fs.String("control", defaultControlPath(), "control socket, for the handoff to a new hub ('' to turn it off)")
@@ -113,6 +126,8 @@ func runHub(ctx context.Context, args []string) error {
 	fs.Var(&agentAddrs, "agents", "agent listener, unix:PATH or tcp:ADDR (repeatable)")
 	fs.Var(&launches, "launch", "NAME=COMMAND: start an agent that speaks on its stdio (repeatable)")
 	orphan := fs.String("orphan-timeout", "", "the --orphan-timeout of the agents started in vk microVMs (default: the agent's)")
+	upgradeFrom := fs.String("upgrade-from", self, "the binary that `claude-hub upgrade` starts in place of this hub")
+	check := fs.Bool("check", false, "check the options, print ok and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -133,6 +148,10 @@ func runHub(ctx context.Context, args []string) error {
 		if _, _, err := splitAddr(a); err != nil {
 			return err
 		}
+	}
+	if *check {
+		fmt.Println("ok")
+		return nil
 	}
 	token := os.Getenv("CLAUDE_HUB_TOKEN")
 	if token == "" {
@@ -161,7 +180,8 @@ func runHub(ctx context.Context, args []string) error {
 	}
 	defer ls.closeInherited()
 
-	h := hub.New(hub.Config{Token: token, Context: ctx, LaunchedFile: launchedFilePath(), OrphanTimeout: *orphan})
+	h := hub.New(hub.Config{Token: token, Context: ctx, LaunchedFile: launchedFilePath(), OrphanTimeout: *orphan,
+		UpgradeFrom: *upgradeFrom, Args: args})
 	own := map[string]net.Listener{} // the listeners to hand over, by name
 	for _, a := range agentAddrs {
 		network, addr, err := splitAddr(a)
@@ -223,6 +243,7 @@ func runHub(ctx context.Context, args []string) error {
 			handedOver <- handoff.Serve(ctl, token, func() (map[string]*os.File, error) {
 				log.Printf("handoff: a new hub takes over: handing over the listeners")
 				handingOver.Store(true)
+				h.TakeoverBegins()
 				files := map[string]*os.File{}
 				var errs []error
 				for name, l := range own {
@@ -245,7 +266,9 @@ func runHub(ctx context.Context, args []string) error {
 	}
 	unlock() // the control socket accepts: the next hub can take over
 
-	removeHubFile := writeHubFile(hubInfo{URL: "http://" + guiHost(ln.Addr()), Token: token})
+	hash, _ := build.Hash()
+	removeHubFile := writeHubFile(hubInfo{URL: "http://" + guiHost(ln.Addr()), Token: token,
+		PID: os.Getpid(), Build: hash, Binary: self, Args: args})
 	fmt.Fprintf(os.Stderr, "claude-hub: GUI at http://%s/?token=%s\n", guiHost(ln.Addr()), token)
 	err = srv.Serve(ln)
 	if handingOver.Load() {
@@ -418,8 +441,12 @@ func runAgent(ctx context.Context, args []string) error {
 
 // hubInfo is how a command on the host finds the running hub.
 type hubInfo struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
+	URL    string   `json:"url"`
+	Token  string   `json:"token"`
+	PID    int      `json:"pid,omitempty"`
+	Build  string   `json:"build,omitempty"`  // hash of the hub's binary
+	Binary string   `json:"binary,omitempty"` // its path
+	Args   []string `json:"args,omitempty"`   // the options of the hub command
 }
 
 // hubFilePath is where the hub writes its hubInfo, or "" without XDG_RUNTIME_DIR.
@@ -533,4 +560,48 @@ func (info hubInfo) call(ctx context.Context, method, path string, body any) ([]
 		return nil, fmt.Errorf("hub: %s", strings.TrimSpace(string(answer)))
 	}
 	return answer, nil
+}
+
+// upgradeWait is how long `claude-hub upgrade` waits for the new hub to serve.
+const upgradeWait = 60 * time.Second
+
+// runUpgrade asks the running hub to hand over to the build of its
+// --upgrade-from, and waits until the hub at the same URL runs that build.
+func runUpgrade(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
+	hubURL := fs.String("hub", "", "hub URL, with the token in CLAUDE_HUB_TOKEN (default: the hub in $XDG_RUNTIME_DIR/claude-hub.json)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("upgrade: unexpected argument (the hub's --upgrade-from names the binary)")
+	}
+	info, err := findHub(*hubURL)
+	if err != nil {
+		return err
+	}
+	answer, err := info.call(ctx, "POST", "/api/upgrade", nil)
+	if err != nil {
+		return err
+	}
+	var want struct {
+		Build string `json:"build"`
+	}
+	_ = json.Unmarshal(answer, &want)
+	for deadline := time.Now().Add(upgradeWait); ; {
+		var v hub.VersionInfo
+		if answer, err := info.call(ctx, "GET", "/api/version", nil); err == nil &&
+			json.Unmarshal(answer, &v) == nil && v.Build == want.Build {
+			fmt.Printf("the hub runs build %s\n", v.Build)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the hub at %s does not run build %s after %s", info.URL, want.Build, upgradeWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

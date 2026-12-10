@@ -57,3 +57,11 @@ tasks:
         echo "the hub did not start; end of {{.LOG}}:" >&2
         tail -n 20 "{{.LOG}}" >&2
         exit 1
+
+  upgrade:
+    desc: "Vet, test and build, then hand the running hub over to the new build"
+    cmds:
+      - go vet ./...
+      - task: test
+      - task: build
+      - "{{.BIN}} upgrade"

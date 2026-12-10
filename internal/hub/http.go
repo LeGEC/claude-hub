@@ -84,6 +84,17 @@ func (h *Hub) Handler() http.Handler {
 		writeErr(w, h.StopSession(r.PathValue("id")))
 	})
 	mux.HandleFunc("GET /api/sessions/{id}/events", h.serveEvents)
+	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Version()) })
+	mux.HandleFunc("POST /api/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		hash, err := h.Upgrade()
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]string{"build": hash})
+	})
 	mux.HandleFunc("POST /api/vk", func(w http.ResponseWriter, r *http.Request) {
 		var o VKOptions
 		if !readJSON(w, r, &o) {
@@ -188,6 +199,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func writeErr(w http.ResponseWriter, err error) {
+	var conflict conflictError
 	switch {
 	case err == nil:
 		w.WriteHeader(http.StatusNoContent)
@@ -195,7 +207,7 @@ func writeErr(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, errInvalid):
 		http.Error(w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, errNotConnected), errors.Is(err, errTooOld):
+	case errors.Is(err, errNotConnected), errors.Is(err, errTooOld), errors.As(err, &conflict):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadGateway)

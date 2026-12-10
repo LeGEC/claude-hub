@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"claude-hub/internal/wire"
 )
@@ -34,6 +35,10 @@ type Config struct {
 	// starts in vk microVMs, unless the request gives one. Empty: the
 	// agent's default.
 	OrphanTimeout string
+	// UpgradeFrom is the binary of the next build, and Args the options of
+	// the hub command: an upgrade runs "UpgradeFrom hub Args".
+	UpgradeFrom string
+	Args        []string
 }
 
 // Hub is the orchestrator state. All state is in memory.
@@ -44,6 +49,13 @@ type Hub struct {
 	sessions map[string]*session
 	order    []string   // session ids in creation order
 	fileMu   sync.Mutex // guards the launched-agents file
+
+	upMu         sync.Mutex  // guards upStat and upHash
+	upStat       os.FileInfo // the upgrade file when it was hashed
+	upHash       string
+	upgrading    atomic.Bool
+	takeover     chan struct{} // closed when a new hub takes over
+	takeoverOnce sync.Once
 }
 
 type agentConn struct {
@@ -99,7 +111,7 @@ func New(cfg Config) *Hub {
 	if cfg.Context == nil {
 		cfg.Context = context.Background()
 	}
-	return &Hub{cfg: cfg, agents: map[string]*agentConn{}, sessions: map[string]*session{}}
+	return &Hub{cfg: cfg, agents: map[string]*agentConn{}, sessions: map[string]*session{}, takeover: make(chan struct{})}
 }
 
 // NewToken returns a random token.
