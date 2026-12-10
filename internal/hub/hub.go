@@ -56,13 +56,23 @@ type session struct {
 	log             []Entry
 	changed         chan struct{} // closed and replaced on each append
 	claudeSessionID string
-	pending         map[string]json.RawMessage // can_use_tool request_id -> tool input
-	working         bool                       // a user message has no result yet
+	pending         map[string]request // can_use_tool request_id -> the request
+	working         bool               // a user message has no result yet
 	exited          bool
 }
 
+// request is a pending can_use_tool request.
+type request struct {
+	tool  string
+	input json.RawMessage
+}
+
+// askTool is the tool that Claude uses to ask the user a question. Its
+// can_use_tool request is the question; the answers go back in the input.
+const askTool = "AskUserQuestion"
+
 func newSession(id, agent, cwd string) *session {
-	return &session{id: id, agent: agent, cwd: cwd, changed: make(chan struct{}), pending: map[string]json.RawMessage{}}
+	return &session{id: id, agent: agent, cwd: cwd, changed: make(chan struct{}), pending: map[string]request{}}
 }
 
 // New returns an empty hub.
@@ -239,8 +249,9 @@ func (s *session) apply(e Entry) {
 		SessionID string `json:"session_id"`
 		RequestID string `json:"request_id"`
 		Request   struct {
-			Subtype string          `json:"subtype"`
-			Input   json.RawMessage `json:"input"`
+			Subtype  string          `json:"subtype"`
+			ToolName string          `json:"tool_name"`
+			Input    json.RawMessage `json:"input"`
 		} `json:"request"`
 		Response struct {
 			RequestID string `json:"request_id"`
@@ -253,7 +264,7 @@ func (s *session) apply(e Entry) {
 		case ev.Type == "system" && ev.Subtype == "init":
 			s.claudeSessionID = ev.SessionID
 		case ev.Type == "control_request" && ev.Request.Subtype == "can_use_tool":
-			s.pending[ev.RequestID] = ev.Request.Input
+			s.pending[ev.RequestID] = request{ev.Request.ToolName, ev.Request.Input}
 		case ev.Type == "control_cancel_request":
 			delete(s.pending, ev.RequestID)
 		case ev.Type == "result":
@@ -268,7 +279,7 @@ func (s *session) apply(e Entry) {
 		}
 	case wire.SrcAgent:
 		s.exited, s.working = true, false
-		s.pending = map[string]json.RawMessage{}
+		s.pending = map[string]request{}
 	}
 	s.log = append(s.log, e)
 	close(s.changed)
@@ -283,6 +294,11 @@ func (h *Hub) state(s *session) string {
 	case h.agents[s.agent] == nil:
 		return "disconnected"
 	case len(s.pending) > 0:
+		for _, r := range s.pending {
+			if r.tool == askTool {
+				return "question"
+			}
+		}
 		return "permission"
 	case s.working:
 		return "working"
@@ -358,20 +374,27 @@ func (h *Hub) Interrupt(id string) error {
 		"request": map[string]any{"subtype": "interrupt"}})
 }
 
-// AnswerPermission answers a pending can_use_tool request.
-func (h *Hub) AnswerPermission(id, requestID string, allow bool, message string) error {
+// AnswerPermission answers a pending can_use_tool request. With allow, the
+// tool runs with updatedInput, or with the input of the request if
+// updatedInput is empty. This is also how a question of Claude is answered:
+// the updated input of AskUserQuestion carries the answers.
+func (h *Hub) AnswerPermission(id, requestID string, allow bool, message string, updatedInput json.RawMessage) error {
 	h.mu.Lock()
-	var input json.RawMessage
+	var req request
 	ok := false
 	if s := h.sessions[id]; s != nil {
 		// Removed now, not when the answer comes back in the log: a second
 		// answer to the same request must fail.
-		input, ok = s.pending[requestID]
+		req, ok = s.pending[requestID]
 		delete(s.pending, requestID)
 	}
 	h.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("permission request %q: %w", requestID, errNotFound)
+	}
+	input := req.input
+	if len(updatedInput) > 0 && string(updatedInput) != "null" {
+		input = updatedInput
 	}
 	decision := map[string]any{"behavior": "allow", "updatedInput": input}
 	if !allow {
@@ -423,7 +446,7 @@ type SessionInfo struct {
 	ID              string `json:"id"`
 	Agent           string `json:"agent"`
 	Cwd             string `json:"cwd"`
-	State           string `json:"state"` // idle, working, permission, disconnected, exited
+	State           string `json:"state"` // idle, working, permission, question, disconnected, exited
 	ClaudeSessionID string `json:"claude_session_id"`
 	Pending         int    `json:"pending"`
 }

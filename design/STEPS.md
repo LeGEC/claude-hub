@@ -68,3 +68,14 @@
   Claude sandbox. Open assumption: `vk exec` passes binary stdin and its end
   to the guest command.
 - Status: done, real-vk check open.
+
+## 6. Questions of Claude
+
+- Goal: acceptance criterion 11.
+- Done: `updated_input` in the permissions call, the `question` state, GUI
+  cards for `AskUserQuestion` (form) and `ExitPlanMode` (plan text).
+- Verified: `TestQuestion` (e2e, fake claude), `TestPendingPermissionLifecycle`.
+  By hand with the real claude 2.1.x (haiku): the `AskUserQuestion` request
+  arrives as specified, and an answer sent through the API comes back in
+  Claude's reply. **The GUI cards are not verified in a browser.**
+- Status: done, browser check open.

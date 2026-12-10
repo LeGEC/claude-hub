@@ -206,7 +206,7 @@ func TestPendingPermissionLifecycle(t *testing.T) {
 	waitState(t, h, id, "permission")
 	event(c, id, 2, wire.SrcClaude, `{"type":"control_cancel_request","request_id":"r1"}`)
 	waitPending(0)
-	if err := h.AnswerPermission(id, "r1", true, ""); !errors.Is(err, errNotFound) {
+	if err := h.AnswerPermission(id, "r1", true, "", nil); !errors.Is(err, errNotFound) {
 		t.Errorf("answer to cancelled request: %v", err)
 	}
 
@@ -219,20 +219,33 @@ func TestPendingPermissionLifecycle(t *testing.T) {
 	// The answer carries the tool input back, and cannot be given twice.
 	ask(5, "r3")
 	waitPending(1)
-	if err := h.AnswerPermission(id, "r3", true, ""); err != nil {
+	if err := h.AnswerPermission(id, "r3", true, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	f, _ := c.Recv()
 	if f.Type != wire.Input || !bytes.Contains(f.Data, []byte(`"updatedInput":{"command":"ls"}`)) {
 		t.Errorf("answer frame = %s", f.Data)
 	}
-	if err := h.AnswerPermission(id, "r3", true, ""); !errors.Is(err, errNotFound) {
+	if err := h.AnswerPermission(id, "r3", true, "", nil); !errors.Is(err, errNotFound) {
 		t.Errorf("second answer: %v", err)
 	}
 
-	ask(6, "r4")
+	// A question of Claude: its own state, and the answers replace the input.
+	event(c, id, 6, wire.SrcClaude,
+		`{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}}`)
+	waitState(t, h, id, "question")
+	if err := h.AnswerPermission(id, "q1", true, "", json.RawMessage(`{"questions":[],"answers":{"Q":"A"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	f, _ = c.Recv()
+	if !bytes.Contains(f.Data, []byte(`"updatedInput":{"questions":[],"answers":{"Q":"A"}}`)) {
+		t.Errorf("question answer frame = %s", f.Data)
+	}
+	waitState(t, h, id, "idle")
+
+	ask(7, "r4")
 	waitPending(1)
-	event(c, id, 7, wire.SrcAgent, exitEvent)
+	event(c, id, 8, wire.SrcAgent, exitEvent)
 	waitState(t, h, id, "exited")
 	if got := sessionInfo(h, id).Pending; got != 0 {
 		t.Errorf("pending after exit = %d", got)

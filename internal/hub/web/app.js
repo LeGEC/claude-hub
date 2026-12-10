@@ -69,6 +69,7 @@ const STATE_LABEL = {
   idle: "waits for a message",
   working: "working",
   permission: "waits for a permission",
+  question: "waits for an answer",
   disconnected: "agent disconnected",
   exited: "ended",
 };
@@ -90,7 +91,7 @@ function updateHeader() {
   $("#session-title").textContent = s ? `${s.agent}: ${s.cwd || "~"} (${STATE_LABEL[s.state] || s.state})` : "No session selected";
   const live = s && s.state !== "exited" && s.state !== "disconnected";
   $("#stop").hidden = !live;
-  $("#interrupt").hidden = !(s && (s.state === "working" || s.state === "permission"));
+  $("#interrupt").hidden = !(s && (s.state === "working" || s.state === "permission" || s.state === "question"));
   $("#resume").hidden = !(s && s.state === "exited" && s.claude_session_id);
   for (const c of $("#composer").elements) c.disabled = !live;
   $("#transcript").classList.toggle("working", !!s && s.state === "working");
@@ -194,7 +195,12 @@ function renderInput(d) {
     add(el("div", "msg user", typeof c === "string" ? c : resultText(c)));
   } else if (d.type === "control_response") {
     const r = d.response.response || {};
-    markAnswered(d.response.request_id, r.behavior === "allow" ? "Allowed" : `Denied${r.message ? ": " + r.message : ""}`);
+    const answers = r.updatedInput && r.updatedInput.answers;
+    let text = `Denied${r.message ? ": " + r.message : ""}`;
+    if (r.behavior === "allow") {
+      text = answers ? "Answered: " + Object.entries(answers).map(([q, a]) => `${q} → ${a}`).join("; ") : "Allowed";
+    }
+    markAnswered(d.response.request_id, text);
   } else if (d.type === "control_request" && d.request.subtype === "interrupt") {
     add(el("div", "msg info", "Interrupted by the user"));
   }
@@ -207,28 +213,86 @@ function renderExit(d) {
   refreshSoon();
 }
 
+// Answers a can_use_tool request: {allow, message} or {allow, updated_input}.
+async function answerRequest(requestId, body) {
+  try {
+    await api("POST", `/api/sessions/${encodeURIComponent(current)}/permissions/${encodeURIComponent(requestId)}`, body);
+  } catch (err) {
+    report(err);
+  }
+}
+
+// Asks for an optional reason, then denies. Cancel keeps the request open.
+function denyRequest(requestId, question) {
+  const message = prompt(question, "");
+  if (message !== null) answerRequest(requestId, { allow: false, message });
+}
+
 function renderPermission(requestId, req) {
+  const input = req.input || {};
+  if (req.tool_name === "AskUserQuestion" && Array.isArray(input.questions)) return renderQuestion(requestId, req);
   const card = add(el("div", "msg permission"));
-  card.append(el("strong", "", `Permission: ${req.display_name || req.tool_name}`));
+  const plan = req.tool_name === "ExitPlanMode" && typeof input.plan === "string";
+  card.append(el("strong", "", plan ? "Claude proposes a plan" : `Permission: ${req.display_name || req.tool_name}`));
   if (req.description) card.append(el("div", "", req.description));
   if (req.decision_reason) card.append(el("div", "muted", req.decision_reason));
-  card.append(el("pre", "", JSON.stringify(req.input, null, 2)));
+  if (plan) card.append(el("div", "plan", input.plan));
+  else card.append(el("pre", "", JSON.stringify(req.input, null, 2)));
   const buttons = card.appendChild(el("div", "buttons"));
-  const answer = (allow) => async () => {
-    let message = "";
-    if (!allow) {
-      message = prompt("Reason for Claude (optional):", "") ?? "";
+  const allow = buttons.appendChild(el("button", "", plan ? "Approve" : "Allow"));
+  allow.onclick = () => answerRequest(requestId, { allow: true });
+  const deny = buttons.appendChild(el("button", "", plan ? "Reject" : "Deny"));
+  deny.onclick = () => denyRequest(requestId, plan ? "What should Claude change? (optional)" : "Reason for Claude (optional):");
+  permissionCards.set(requestId, card);
+}
+
+// A question of Claude (the AskUserQuestion tool). The answer is the tool
+// input with one more field: answers, {question text: chosen label(s) or text}.
+function renderQuestion(requestId, req) {
+  const questions = req.input.questions;
+  const card = add(el("form", "msg permission question"));
+  card.append(el("strong", "", "Claude asks"));
+  questions.forEach((q, i) => {
+    const options = Array.isArray(q.options) ? q.options : [];
+    const set = card.appendChild(el("fieldset"));
+    set.append(el("legend", "", q.header || `Question ${i + 1}`), el("div", "q-text", q.question));
+    for (const o of options) {
+      const label = set.appendChild(el("label"));
+      const box = label.appendChild(el("input"));
+      box.type = q.multiSelect ? "checkbox" : "radio";
+      box.name = `q${i}`;
+      box.value = o.label;
+      label.append(el("span", "", o.label));
+      if (o.description) label.append(el("span", "muted", ` — ${o.description}`));
     }
-    try {
-      await api("POST", `/api/sessions/${encodeURIComponent(current)}/permissions/${encodeURIComponent(requestId)}`, { allow, message });
-    } catch (err) {
-      report(err);
+    const other = set.appendChild(el("input", "other"));
+    other.name = `other${i}`;
+    other.placeholder = options.length ? "Other answer" : "Answer";
+    if (!q.multiSelect) { // a typed answer replaces the selected option
+      other.oninput = () => {
+        if (other.value.trim()) for (const b of set.querySelectorAll("input[type=radio]")) b.checked = false;
+      };
+      set.onchange = (ev) => { if (ev.target.type === "radio") other.value = ""; };
     }
+  });
+  const buttons = card.appendChild(el("div", "buttons"));
+  buttons.append(el("button", "", "Answer"));
+  const dismiss = buttons.appendChild(el("button", "", "Decline"));
+  dismiss.type = "button";
+  dismiss.onclick = () => denyRequest(requestId, "Message for Claude instead of an answer (optional):");
+  card.onsubmit = (ev) => {
+    ev.preventDefault();
+    const data = new FormData(card);
+    const answers = {};
+    for (let i = 0; i < questions.length; i++) {
+      const picked = data.getAll(`q${i}`);
+      const other = (data.get(`other${i}`) || "").trim();
+      if (other) picked.push(other);
+      if (picked.length === 0) return alert(`No answer for: ${questions[i].question}`);
+      answers[questions[i].question] = picked.join(", ");
+    }
+    answerRequest(requestId, { allow: true, updated_input: { ...req.input, answers } });
   };
-  const allow = buttons.appendChild(el("button", "", "Allow"));
-  allow.onclick = answer(true);
-  const deny = buttons.appendChild(el("button", "", "Deny"));
-  deny.onclick = answer(false);
   permissionCards.set(requestId, card);
 }
 
@@ -237,6 +301,7 @@ function markAnswered(requestId, text) {
   if (!card) return;
   permissionCards.delete(requestId);
   card.classList.add("answered");
+  for (const c of card.querySelectorAll("input")) c.disabled = true;
   card.querySelector(".buttons").replaceChildren(el("em", "", text));
 }
 

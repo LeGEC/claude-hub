@@ -37,7 +37,8 @@ func TestMain(m *testing.M) {
 }
 
 // fakeClaude imitates `claude -p --input-format stream-json --output-format stream-json`.
-// "tool:CMD" asks for a Bash permission; "sleep" blocks; anything else is echoed.
+// "tool:CMD" asks for a Bash permission; "ask:Q" asks the user the question Q;
+// "sleep" blocks; anything else is echoed.
 func fakeClaude() int {
 	if p := os.Getenv("FAKE_CLAUDE_ARGS"); p != "" {
 		_ = os.WriteFile(p, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
@@ -75,6 +76,34 @@ func fakeClaude() int {
 			select {}
 		case text == "wait": // the turn stays open until the next input (an interrupt)
 			continue
+		case strings.HasPrefix(text, "ask:"):
+			q := text[4:]
+			_ = out.Encode(map[string]any{"type": "control_request", "request_id": "ask-1", "request": map[string]any{
+				"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": map[string]any{"questions": []any{
+					map[string]any{"question": q, "header": "Test", "multiSelect": false, "options": []any{
+						map[string]any{"label": "red", "description": "warm"}, map[string]any{"label": "blue", "description": "cold"}}}}}}})
+			if !in.Scan() {
+				return 1
+			}
+			var resp struct {
+				Response struct {
+					Response struct {
+						Behavior     string `json:"behavior"`
+						Message      string `json:"message"`
+						UpdatedInput struct {
+							Questions []any             `json:"questions"`
+							Answers   map[string]string `json:"answers"`
+						} `json:"updatedInput"`
+					} `json:"response"`
+				} `json:"response"`
+			}
+			_ = json.Unmarshal(in.Bytes(), &resp)
+			r := resp.Response.Response
+			if r.Behavior == "allow" {
+				say(fmt.Sprintf("answer: %s (%d question)", r.UpdatedInput.Answers[q], len(r.UpdatedInput.Questions)))
+			} else {
+				say("no answer: " + r.Message)
+			}
 		case strings.HasPrefix(text, "tool:"):
 			_ = out.Encode(map[string]any{"type": "control_request", "request_id": "req-1", "request": map[string]any{
 				"subtype": "can_use_tool", "tool_name": "Bash", "input": map[string]any{"command": text[5:]}}})
@@ -373,6 +402,35 @@ func TestPermissionAllowDeny(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("answer twice: status %d, want 404", resp.StatusCode)
 	}
+}
+
+// AC11: a question of claude reaches the API, and the answers reach claude.
+func TestQuestion(t *testing.T) {
+	e := newEnv(t)
+	e.runAgent("host", fakeClaudeCmd())
+	id := e.startSession("host")
+	s := e.events(id)
+
+	e.send(id, "ask:Which color?")
+	en := s.waitFor(`"can_use_tool"`, "AskUserQuestion")
+	e.waitState(id, "question")
+	var req struct {
+		Request struct {
+			Input map[string]any `json:"input"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(en.Data, &req); err != nil {
+		t.Fatal(err)
+	}
+	req.Request.Input["answers"] = map[string]string{"Which color?": "blue"}
+	e.call("POST", "/api/sessions/"+id+"/permissions/ask-1", map[string]any{"allow": true, "updated_input": req.Request.Input}, nil)
+	s.waitFor("answer: blue (1 question)")
+	e.waitState(id, "idle")
+
+	e.send(id, "ask:Again?")
+	s.waitFor(`"can_use_tool"`, "Again?")
+	e.call("POST", "/api/sessions/"+id+"/permissions/ask-1", map[string]any{"allow": false, "message": "skip it"}, nil)
+	s.waitFor("no answer: skip it")
 }
 
 // AC3: stop kills claude; the log ends with an exit entry.

@@ -40,3 +40,8 @@
   agent over stdio. User: assume `vk` is installed and that the hub is in
   the namespace that manages the VM. Tests use a fake `vk`; a real VM could
   not be booted from the sandbox (vk state directory is read-only).
+- Questions of Claude: `AskUserQuestion` arrives as a `can_use_tool`
+  request (also with `requires_user_interaction: true`); the answer is
+  `allow` with `updatedInput.answers`. Checked with the real claude: the
+  reply was `CHOSEN=Blue`. Fixed `.permission { background }` in style.css
+  (`var(--surface)7e6`, left by the colour-variable change).

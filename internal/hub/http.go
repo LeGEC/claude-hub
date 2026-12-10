@@ -47,13 +47,14 @@ func (h *Hub) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /api/sessions/{id}/permissions/{req}", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Allow   bool   `json:"allow"`
-			Message string `json:"message"`
+			Allow        bool            `json:"allow"`
+			Message      string          `json:"message"`
+			UpdatedInput json.RawMessage `json:"updated_input"`
 		}
 		if !readJSON(w, r, &body) {
 			return
 		}
-		writeErr(w, h.AnswerPermission(r.PathValue("id"), r.PathValue("req"), body.Allow, body.Message))
+		writeErr(w, h.AnswerPermission(r.PathValue("id"), r.PathValue("req"), body.Allow, body.Message, body.UpdatedInput))
 	})
 	mux.HandleFunc("POST /api/sessions/{id}/interrupt", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.Interrupt(r.PathValue("id")))
