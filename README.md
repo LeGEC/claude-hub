@@ -40,6 +40,9 @@ new build, with no failed connection.
 options, and the new hub takes over. The GUI shows a "Restart on new build"
 button while the binary on disk differs from the running one. With
 `hub --upgrade-from PATH`, the next build is read from another file.
+Before an upgrade, the hub keeps its own binary (`hub --previous PATH`):
+`claude-hub upgrade --revert`, or the "Revert to the previous build" link of
+the GUI, goes back to it.
 
 `claude-hub upgrade --agent NAME` makes an agent become the hub's build,
 in place: the Claude processes and the sessions stay. The hub names its

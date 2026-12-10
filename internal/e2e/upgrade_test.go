@@ -20,6 +20,8 @@ type versionInfo struct {
 	UpgradeFrom      string `json:"upgrade_from"`
 	UpgradeBuild     string `json:"upgrade_build"`
 	UpgradeAvailable bool   `json:"upgrade_available"`
+	PreviousBuild    string `json:"previous_build"`
+	RevertAvailable  bool   `json:"revert_available"`
 }
 
 // newBuild writes "another build" of the test binary: the same program,
@@ -59,7 +61,8 @@ func TestUpgrade(t *testing.T) {
 	dir := t.TempDir()
 	next, nextHash := newBuild(t)
 	sock := filepath.Join(dir, "agents.sock")
-	a := startHub(t, dir, "tok", "--http", "127.0.0.1:0", "--agents", "unix:"+sock, "--upgrade-from", next)
+	previous := filepath.Join(dir, "previous")
+	a := startHub(t, dir, "tok", "--http", "127.0.0.1:0", "--agents", "unix:"+sock, "--upgrade-from", next, "--previous", previous)
 	killHubOfFile(t, dir)
 	e := &env{t: t, token: "tok", base: a.waitServing()}
 	e.startAgentProcess("box", "unix:"+sock)
@@ -71,17 +74,18 @@ func TestUpgrade(t *testing.T) {
 
 	var v versionInfo
 	e.call("GET", "/api/version", nil, &v)
-	if !v.UpgradeAvailable || v.UpgradeBuild != nextHash || v.UpgradeFrom != next || v.Build == nextHash || v.Build == "" {
+	if !v.UpgradeAvailable || v.UpgradeBuild != nextHash || v.UpgradeFrom != next || v.Build == nextHash || v.Build == "" || v.RevertAvailable {
 		t.Fatalf("version before the upgrade: %+v, next build %s", v, nextHash)
 	}
+	first := v.Build
 
 	t.Setenv("XDG_RUNTIME_DIR", dir) // where `claude-hub upgrade` finds the hub
 	if code := cli.Main([]string{"upgrade"}); code != 0 {
 		t.Fatalf("claude-hub upgrade: exit code %d", code)
 	}
 	e.call("GET", "/api/version", nil, &v) // the same URL
-	if v.Build != nextHash || v.UpgradeAvailable {
-		t.Fatalf("version after the upgrade: %+v, want build %s", v, nextHash)
+	if v.Build != nextHash || v.UpgradeAvailable || !v.RevertAvailable || v.PreviousBuild != first {
+		t.Fatalf("version after the upgrade: %+v, want build %s, previous %s", v, nextHash, first)
 	}
 	var info struct {
 		PID    int
@@ -107,6 +111,26 @@ func TestUpgrade(t *testing.T) {
 	}
 	if code := cli.Main([]string{"upgrade"}); code != 1 {
 		t.Errorf("claude-hub upgrade with no new build: exit code %d, want 1", code)
+	}
+
+	// The revert: the previous build serves again, and the sessions go on.
+	// The file of --upgrade-from is an upgrade again; there is no revert.
+	if code := cli.Main([]string{"upgrade", "--revert"}); code != 0 {
+		t.Fatalf("claude-hub upgrade --revert: exit code %d", code)
+	}
+	e.call("GET", "/api/version", nil, &v)
+	if v.Build != first || !v.UpgradeAvailable || v.UpgradeBuild != nextHash || v.RevertAvailable {
+		t.Fatalf("version after the revert: %+v, want build %s", v, first)
+	}
+	e.waitAgent("box")
+	s = e.events(id)
+	s.waitFor("echo: after")
+	e.send(id, "reverted")
+	s.waitFor("echo: reverted")
+	resp = e.request("POST", "/api/revert", nil)
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Errorf("revert with no previous build: status %d, want 409", resp.StatusCode)
 	}
 }
 

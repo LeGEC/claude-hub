@@ -126,6 +126,16 @@ func (h *Hub) Handler() http.Handler {
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(map[string]string{"build": hash})
 	})
+	mux.HandleFunc("POST /api/revert", func(w http.ResponseWriter, r *http.Request) {
+		hash, err := h.Revert()
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]string{"build": hash})
+	})
 	mux.HandleFunc("POST /api/vk", func(w http.ResponseWriter, r *http.Request) {
 		var o VKOptions
 		if !readJSON(w, r, &o) {

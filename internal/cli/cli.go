@@ -32,12 +32,12 @@ import (
 
 const usage = `usage:
   claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
-                   [--orphan-timeout D] [--upgrade-from PATH] [--probation D] [--check]
+                   [--orphan-timeout D] [--upgrade-from PATH] [--previous PATH] [--probation D] [--check]
   claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
                    [--orphan-timeout D] [--state-dir DIR]
   claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] VM
   claude-hub vk    [--hub URL] [--name NAME] --stop VM
-  claude-hub upgrade [--hub URL] [--agent NAME]
+  claude-hub upgrade [--hub URL] [--agent NAME | --revert]
   claude-hub version
 
 The token comes from CLAUDE_HUB_TOKEN. The hub takes the one of the hub file
@@ -51,7 +51,9 @@ the hub: the next hub attaches to it again. "vk --stop" ends it, and so
 does --orphan-timeout (default 30m with stdio) with no hub.
 "upgrade" asks the running hub to start the binary of its --upgrade-from
 (default: its own path, for a build in place) with its own options; the new
-hub takes over. "hub --check" only checks the options. "upgrade --agent"
+hub takes over. Before, the hub keeps its own binary in --previous (default:
+claude-hub/hub-previous in the user cache directory): "upgrade --revert"
+goes back to that build. "hub --check" only checks the options. "upgrade --agent"
 makes an agent become the hub's build in place, with its sessions: the hub
 sends its binary if the agent does not have it.
 An agent keeps its session logs, and the binaries that the hub sends, in
@@ -148,6 +150,7 @@ func runHub(ctx context.Context, args []string) error {
 	fs.Var(&launches, "launch", "NAME=COMMAND: start an agent that speaks on its stdio (repeatable)")
 	orphan := fs.String("orphan-timeout", "", "the --orphan-timeout of the agents started in vk microVMs (default: the agent's)")
 	upgradeFrom := fs.String("upgrade-from", self, "the binary that `claude-hub upgrade` starts in place of this hub")
+	previous := fs.String("previous", defaultPreviousPath(), "where an upgrade keeps the running binary, for `claude-hub upgrade --revert` ('' for no revert)")
 	fs.DurationVar(&r.probation, "probation", time.Minute, "after a handoff, how long this hub watches the new hub, to take the service back if it ends")
 	check := fs.Bool("check", false, "check the options, print ok and exit")
 	if err := fs.Parse(args); err != nil {
@@ -219,7 +222,7 @@ func runHub(ctx context.Context, args []string) error {
 	}
 
 	r.h = hub.New(hub.Config{Token: r.token, Context: ctx, LaunchedFile: launchedFilePath(), OrphanTimeout: *orphan,
-		UpgradeFrom: *upgradeFrom, Args: args})
+		UpgradeFrom: *upgradeFrom, PreviousFile: *previous, Args: args})
 	for first := true; ; first = false {
 		back, err := r.serve(ctx, &ls, pred, first, func() { unlock() })
 		ls.closeInherited()
@@ -578,6 +581,16 @@ type hubInfo struct {
 	Args   []string `json:"args,omitempty"`   // the options of the hub command
 }
 
+// defaultPreviousPath is the default of --previous: in the user cache
+// directory, which outlives a reboot, or "" (no revert) without one.
+func defaultPreviousPath() string {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(cache, "claude-hub", "hub-previous")
+}
+
 // hubFilePath is where the hub writes its hubInfo, or "" without XDG_RUNTIME_DIR.
 func hubFilePath() string {
 	dir := os.Getenv("XDG_RUNTIME_DIR")
@@ -695,13 +708,18 @@ func (info hubInfo) call(ctx context.Context, method, path string, body any) ([]
 const upgradeWait = 60 * time.Second
 
 // runUpgrade asks the running hub to hand over to the build of its
-// --upgrade-from, and waits until the hub at the same URL runs that build.
+// --upgrade-from (with --revert: its previous build), and waits until the
+// hub at the same URL runs that build.
 func runUpgrade(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	hubURL := fs.String("hub", "", "hub URL, with the token in CLAUDE_HUB_TOKEN (default: the hub in $XDG_RUNTIME_DIR/claude-hub.json)")
 	agentName := fs.String("agent", "", "upgrade this agent in place, not the hub")
+	revert := fs.Bool("revert", false, "start the hub's previous build (the one before its last upgrade), not its --upgrade-from")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *revert && *agentName != "" {
+		return errors.New("upgrade: --revert is for the hub, not with --agent")
 	}
 	if fs.NArg() != 0 {
 		return errors.New("upgrade: unexpected argument (the hub's --upgrade-from names the binary)")
@@ -722,7 +740,11 @@ func runUpgrade(ctx context.Context, args []string) error {
 		fmt.Printf("agent %q runs build %s\n", *agentName, got.Build)
 		return nil
 	}
-	answer, err := info.call(ctx, "POST", "/api/upgrade", nil)
+	endpoint := "/api/upgrade"
+	if *revert {
+		endpoint = "/api/revert"
+	}
+	answer, err := info.call(ctx, "POST", endpoint, nil)
 	if err != nil {
 		return err
 	}

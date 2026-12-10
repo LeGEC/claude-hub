@@ -39,6 +39,9 @@ type Config struct {
 	// the hub command: an upgrade runs "UpgradeFrom hub Args".
 	UpgradeFrom string
 	Args        []string
+	// PreviousFile is where an upgrade keeps a copy of the running binary,
+	// for a revert. Empty: no revert.
+	PreviousFile string
 }
 
 // Hub is the orchestrator state. All state is in memory.
@@ -50,9 +53,9 @@ type Hub struct {
 	order    []string   // session ids in creation order
 	fileMu   sync.Mutex // guards the launched-agents file
 
-	upMu      sync.Mutex  // guards upStat, upHash and takeover
-	upStat    os.FileInfo // the upgrade file when it was hashed
-	upHash    string
+	upMu      sync.Mutex // guards upFile, prevFile and takeover
+	upFile    fileHash   // the file of --upgrade-from
+	prevFile  fileHash   // the previous build, of a revert
 	upgrading atomic.Bool
 	takeover  chan struct{} // closed when a new hub takes over; guarded by upMu
 }
