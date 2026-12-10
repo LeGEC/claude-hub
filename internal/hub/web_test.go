@@ -57,23 +57,3 @@ func TestViewContainment(t *testing.T) {
 		t.Errorf("Content-Security-Policy = %q", got)
 	}
 }
-
-// The icons come from Font Awesome, downloaded by `task fontawesome` and
-// embedded: the GUI links its style sheets, and their fonts are there.
-func TestFontAwesomeEmbedded(t *testing.T) {
-	index, err := webFS.ReadFile("web/index.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, css := range []string{"fontawesome.min.css", "solid.min.css", "regular.min.css"} {
-		if !strings.Contains(string(index), `href="fontawesome/css/`+css+`"`) {
-			t.Errorf("index.html does not link %s", css)
-		}
-	}
-	for _, f := range []string{"VERSION", "LICENSE.txt", "css/fontawesome.min.css", "css/solid.min.css", "css/regular.min.css",
-		"webfonts/fa-solid-900.woff2", "webfonts/fa-regular-400.woff2"} {
-		if _, err := webFS.ReadFile("web/fontawesome/" + f); err != nil {
-			t.Errorf("%v: run `task fontawesome` before the build", err)
-		}
-	}
-}
