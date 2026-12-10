@@ -250,6 +250,31 @@ takeover request, then:
 | `error` | Exit with the error. |
 | No answer within 2 s | The hub is stale: forced takeover. Send `SIGTERM` to its process (the peer of the control connection, `SO_PEERCRED`; only if it has our user id and is not us), then `SIGKILL` 2 s later if it still runs. Remove the socket files and listen; a TCP listen is retried for 5 s while the port is released. |
 
+**Startup lock.** Two hubs that start at the same time must not both find
+no hub, then remove each other's socket files. A hub holds an exclusive
+`flock` on `PATH.lock` (next to the control socket; mode 0600; never
+removed) from before it probes the control socket until it accepts on it,
+with all its listeners created. The second hub then finds the first one
+running, and takes over from it. The lock is on a separate file because a
+unix socket file cannot be locked: `open` refuses it (`ENXIO`), and `flock`
+refuses an `O_PATH` descriptor (`EBADF`).
+
+- After `flock` succeeds, the hub compares the inode of its descriptor with
+  the inode at the path. If they differ (or the path is gone), another
+  process removed the file while the hub waited, and a third one may hold
+  a lock on a new file: the hub was beaten to the race. It closes the
+  descriptor and starts again, from the open.
+- The lock is released once the control socket accepts, not right after
+  `Listen`: during a takeover, the new hub holds the control socket but
+  does not accept on it until the old hub has drained. A third hub that
+  probed it then would find no answer, and kill a healthy hub.
+- So the lock is held for milliseconds at a normal start, for the drain
+  of the old hub during a takeover (usually milliseconds, at most 30 s),
+  and for at most about 9 s during a forced takeover. A hub waits for the
+  lock at most 45 s (more than the longest takeover), then exits with an
+  error that names the holder (its pid is in the file). The kernel
+  releases the lock of a process that dies.
+
 The token of the new hub is `CLAUDE_HUB_TOKEN`, else the token in the hub
 file, else a new one. So a hub started again with no environment keeps the
 token, the GUI cookie stays valid, and the agents connect again. The hub
@@ -396,6 +421,11 @@ the stream-json protocol.
 16. A stale control socket (no listener) is replaced. A hub that does not
     answer (stopped with `SIGSTOP`) is killed, and the new hub takes its
     HTTP port.
+17. Two hubs that start together end with one hub, which answers on the
+    control and agent sockets. A hub that starts during a takeover waits,
+    then takes over from the new hub without killing it. A waiter whose lock
+    file was removed and replaced does not take a lock that protects
+    nothing.
 
 ## Open questions
 
