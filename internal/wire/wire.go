@@ -40,6 +40,7 @@ type Frame struct {
 	Model          string          `json:"model,omitempty"`
 	PermissionMode string          `json:"permission_mode,omitempty"`
 	Resume         string          `json:"resume,omitempty"`
+	Claude         string          `json:"claude,omitempty"` // hello: the agent's default; start: the command for this session
 	Data           json.RawMessage `json:"data,omitempty"`
 	Error          string          `json:"error,omitempty"`
 }

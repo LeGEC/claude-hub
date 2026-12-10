@@ -32,6 +32,11 @@ li { padding: 6px 8px; border-radius: 6px; }
 @keyframes pulse { 50% { opacity: .3; } }
 .state-exited { opacity: .6; }
 .actions { display: flex; gap: 8px; }
+#new-session-open { width: 100%; margin-top: 16px; }
+#new-session-dialog { width: min(440px, 90vw); padding: 16px; border: 1px solid var(--border); border-radius: 8px; color: var(--fg); background: var(--surface); }
+#new-session-dialog::backdrop { background: rgb(0 0 0 / .35); }
+#new-session-dialog h2 { margin-top: 0; }
+#new-session .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 form#new-session label { display: block; margin-bottom: 6px; font-size: 12px; color: var(--label); }
 form#new-session input, form#new-session select { width: 100%; padding: 4px; font: inherit; }
 button { font: inherit; padding: 4px 12px; border: 1px solid var(--btn-border); border-radius: 6px; background: var(--surface); cursor: pointer; }

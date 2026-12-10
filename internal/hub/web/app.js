@@ -6,6 +6,7 @@ let sessions = [];
 let current = null;    // selected session id
 let source = null;     // EventSource of the selected session
 let lastSeq = 0;       // EventSource reconnects replay the log: skip what we have
+let agentList = [];
 const permissionCards = new Map(); // request_id -> card element
 
 function el(tag, cls, text) {
@@ -52,10 +53,12 @@ function refreshSoon() {
 }
 
 function renderAgents(agents) {
+  agentList = agents;
   const ul = $("#agents");
   ul.replaceChildren(...agents.map((a) => {
     const li = el("li", "", a.name);
     li.append(el("div", "muted", `${a.host} · ${a.sessions} running`));
+    if (a.claude) li.title = `claude command: ${a.claude}`;
     return li;
   }));
   if (agents.length === 0) ul.append(el("li", "muted", "No agent connected"));
@@ -63,6 +66,14 @@ function renderAgents(agents) {
   const chosen = select.value;
   select.replaceChildren(...agents.map((a) => el("option", "", a.name)));
   if (agents.some((a) => a.name === chosen)) select.value = chosen;
+  if (!$("#new-session-dialog").open) resetClaudeField();
+}
+
+// The "Claude command" field starts with the --claude of the chosen agent.
+function resetClaudeField() {
+  const name = $("#new-session select[name=agent]").value;
+  const a = agentList.find((x) => x.name === name);
+  $("#new-session input[name=claude]").value = a ? a.claude || "" : "";
 }
 
 const STATE_LABEL = {
@@ -355,11 +366,23 @@ function markAnswered(requestId, text) {
 
 // --- Forms and buttons ---
 
+$("#new-session-open").onclick = async () => {
+  await refresh();
+  resetClaudeField();
+  $("#new-session-dialog").showModal();
+};
+$("#new-session-cancel").onclick = () => $("#new-session-dialog").close();
+$("#new-session select[name=agent]").onchange = resetClaudeField;
+
 $("#new-session").onsubmit = async (ev) => {
   ev.preventDefault();
   const body = Object.fromEntries(new FormData(ev.target));
+  const a = agentList.find((x) => x.name === body.agent);
+  body.claude = body.claude.trim();
+  if (a && body.claude === a.claude) body.claude = ""; // the agent's default
   try {
     const { id } = await api("POST", "/api/sessions", body);
+    $("#new-session-dialog").close();
     await refresh();
     select(id);
   } catch (err) {
@@ -395,7 +418,7 @@ $("#resume").onclick = async () => {
   const s = sessions.find((x) => x.id === current);
   if (!s) return;
   try {
-    const { id } = await api("POST", "/api/sessions", { agent: s.agent, cwd: s.cwd, resume: s.claude_session_id });
+    const { id } = await api("POST", "/api/sessions", { agent: s.agent, cwd: s.cwd, claude: s.claude, resume: s.claude_session_id });
     await refresh();
     select(id);
   } catch (err) {

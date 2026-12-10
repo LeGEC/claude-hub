@@ -14,9 +14,10 @@
     <h2>Agents</h2>
     <ul id="agents"></ul>
   </section>
-  <section>
-    <h2>New session</h2>
+  <button id="new-session-open" type="button">+ New session…</button>
+  <dialog id="new-session-dialog">
     <form id="new-session">
+      <h2>New session</h2>
       <label>Agent <select name="agent" required></select></label>
       <label>Directory <input name="cwd" placeholder="agent's working directory"></label>
       <label>Model <input name="model" list="models" placeholder="default"></label>
@@ -32,9 +33,13 @@
         </select>
       </label>
       <label>Resume <input name="resume" placeholder="claude session id (optional)"></label>
-      <button>Start</button>
+      <label>Claude command <input name="claude" placeholder="the agent's --claude"></label>
+      <div class="buttons">
+        <button type="button" id="new-session-cancel">Cancel</button>
+        <button>Start</button>
+      </div>
     </form>
-  </section>
+  </dialog>
   <section>
     <h2>Sessions</h2>
     <ul id="sessions"></ul>

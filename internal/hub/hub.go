@@ -39,6 +39,7 @@ type Hub struct {
 
 type agentConn struct {
 	name, host string
+	claude     string // the agent's default command that runs claude
 	conn       *wire.Conn
 }
 
@@ -53,6 +54,7 @@ type Entry struct {
 // is derived from the log (see apply).
 type session struct {
 	id, agent, cwd  string
+	claude          string // the command that runs claude, if not the agent's default
 	log             []Entry
 	changed         chan struct{} // closed and replaced on each append
 	claudeSessionID string
@@ -169,7 +171,7 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 	if name == "" {
 		name = hello.Host
 	}
-	a := &agentConn{name: name, host: hello.Host, conn: conn}
+	a := &agentConn{name: name, host: hello.Host, claude: hello.Claude, conn: conn}
 	h.mu.Lock()
 	if old := h.agents[name]; old != nil {
 		if launched {
@@ -205,6 +207,7 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 			h.mu.Lock()
 			if s := h.sessions[f.Session]; s == nil {
 				h.sessions[f.Session] = newSession(f.Session, name, f.Cwd)
+				h.sessions[f.Session].claude = f.Claude
 				h.order = append(h.order, f.Session)
 			} else {
 				s.agent = name
@@ -313,6 +316,7 @@ type StartOptions struct {
 	Model          string `json:"model"`
 	PermissionMode string `json:"permission_mode"`
 	Resume         string `json:"resume"`
+	Claude         string `json:"claude"` // command that runs claude, split on spaces; empty: the agent's default
 }
 
 var (
@@ -331,10 +335,11 @@ func (h *Hub) StartSession(o StartOptions) (string, error) {
 		return "", fmt.Errorf("agent %q: %w", o.Agent, errNotFound)
 	}
 	h.sessions[id] = newSession(id, o.Agent, o.Cwd)
+	h.sessions[id].claude = o.Claude
 	h.order = append(h.order, id)
 	h.mu.Unlock()
 	return id, a.conn.Send(wire.Frame{Type: wire.Start, Session: id, Cwd: o.Cwd, Model: o.Model,
-		PermissionMode: o.PermissionMode, Resume: o.Resume})
+		PermissionMode: o.PermissionMode, Resume: o.Resume, Claude: o.Claude})
 }
 
 // liveAgent returns the connection to the agent of a session that can take input.
@@ -420,6 +425,7 @@ func (h *Hub) StopSession(id string) error {
 type AgentInfo struct {
 	Name     string `json:"name"`
 	Host     string `json:"host"`
+	Claude   string `json:"claude"` // default command that runs claude
 	Sessions int    `json:"sessions"`
 }
 
@@ -435,7 +441,7 @@ func (h *Hub) Agents() []AgentInfo {
 				n++
 			}
 		}
-		out = append(out, AgentInfo{Name: a.name, Host: a.host, Sessions: n})
+		out = append(out, AgentInfo{Name: a.name, Host: a.host, Claude: a.claude, Sessions: n})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -446,6 +452,7 @@ type SessionInfo struct {
 	ID              string `json:"id"`
 	Agent           string `json:"agent"`
 	Cwd             string `json:"cwd"`
+	Claude          string `json:"claude"`
 	State           string `json:"state"` // idle, working, permission, question, disconnected, exited
 	ClaudeSessionID string `json:"claude_session_id"`
 	Pending         int    `json:"pending"`
@@ -458,7 +465,7 @@ func (h *Hub) Sessions() []SessionInfo {
 	out := []SessionInfo{}
 	for _, id := range h.order {
 		s := h.sessions[id]
-		out = append(out, SessionInfo{ID: s.id, Agent: s.agent, Cwd: s.cwd, State: h.state(s),
+		out = append(out, SessionInfo{ID: s.id, Agent: s.agent, Cwd: s.cwd, Claude: s.claude, State: h.state(s),
 			ClaudeSessionID: s.claudeSessionID, Pending: len(s.pending)})
 	}
 	return out

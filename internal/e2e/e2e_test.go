@@ -449,6 +449,32 @@ func TestQuestion(t *testing.T) {
 	s.waitFor("no answer: skip it")
 }
 
+// AC13: a session can use another command than the agent's default, which
+// the agents list shows.
+func TestClaudePerSession(t *testing.T) {
+	e := newEnv(t)
+	e.runAgent("box", []string{"/nonexistent/claude", "--flag"})
+	var agents []struct{ Name, Claude string }
+	e.call("GET", "/api/agents", nil, &agents)
+	if len(agents) != 1 || agents[0].Claude != "/nonexistent/claude --flag" {
+		t.Errorf("agents = %+v", agents)
+	}
+	claude := strings.Join(fakeClaudeCmd(), " ")
+	var r struct{ ID string }
+	e.call("POST", "/api/sessions", map[string]any{"agent": "box", "cwd": t.TempDir(), "claude": claude}, &r)
+	s := e.events(r.ID)
+	e.send(r.ID, "custom")
+	s.waitFor("echo: custom")
+	var sessions []struct{ ID, Claude string }
+	e.call("GET", "/api/sessions", nil, &sessions)
+	if len(sessions) != 1 || sessions[0].Claude != claude {
+		t.Errorf("sessions = %+v", sessions)
+	}
+	// Without it, the default applies.
+	id := e.startSession("box")
+	e.events(id).waitFor(`"exit"`, "nonexistent")
+}
+
 // AC3: stop kills claude; the log ends with an exit entry.
 func TestStop(t *testing.T) {
 	e := newEnv(t)

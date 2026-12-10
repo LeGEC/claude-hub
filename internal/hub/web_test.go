@@ -13,7 +13,7 @@ func TestWebAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{`id="agents"`, `id="sessions"`, `id="new-session"`, `id="transcript"`, `id="composer"`, `id="interrupt"`, `id="stop"`, `id="resume"`} {
+	for _, id := range []string{`id="agents"`, `id="sessions"`, `id="new-session"`, `id="new-session-open"`, `<dialog id="new-session-dialog"`, `name="claude"`, `id="transcript"`, `id="composer"`, `id="interrupt"`, `id="stop"`, `id="resume"`} {
 		if !strings.Contains(string(index), id) {
 			t.Errorf("index.html lacks %s", id)
 		}

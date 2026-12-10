@@ -149,7 +149,8 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 	defer stop()
 
 	host, _ := os.Hostname()
-	if err := conn.Send(wire.Frame{Type: wire.Hello, Agent: a.cfg.Name, Token: a.cfg.Token, Host: host}); err != nil {
+	if err := conn.Send(wire.Frame{Type: wire.Hello, Agent: a.cfg.Name, Token: a.cfg.Token, Host: host,
+		Claude: strings.Join(a.cfg.Claude, " ")}); err != nil {
 		return err
 	}
 	f, err := conn.Recv()
@@ -245,7 +246,11 @@ func (a *Agent) start(f wire.Frame) {
 	a.sessions[f.Session] = s
 	a.order = append(a.order, f.Session)
 
-	args := append(append([]string{}, a.cfg.Claude[1:]...), baseArgs...)
+	claude := a.cfg.Claude
+	if c := strings.Fields(f.Claude); len(c) > 0 {
+		claude = c
+	}
+	args := append(append([]string{}, claude[1:]...), baseArgs...)
 	if f.Model != "" {
 		args = append(args, "--model", f.Model)
 	}
@@ -261,7 +266,7 @@ func (a *Agent) start(f wire.Frame) {
 	} else {
 		args = append(args, "--plugin-dir", dir)
 	}
-	cmd := exec.Command(a.cfg.Claude[0], args...)
+	cmd := exec.Command(claude[0], args...)
 	cmd.Dir = f.Cwd
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()

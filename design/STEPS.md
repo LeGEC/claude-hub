@@ -98,3 +98,12 @@
     height message resizes the frame. Screenshot checked.
 - **Not verified in Firefox or Safari.**
 - Status: done.
+
+## 8. Claude command per session
+
+- Goal: acceptance criterion 13.
+- Done: `claude` in `hello`, `start`, the API and the session list; GUI
+  "+ New session…" dialog with a "Claude command" field.
+- Verified: `TestClaudePerSession`; dialog checked in headless Chromium
+  (screenshot).
+- Status: done.
