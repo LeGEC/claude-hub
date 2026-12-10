@@ -72,6 +72,8 @@ A local orchestrator for Claude Code sessions:
 - `claude-hub hub` — the hub.
 - `claude-hub agent` — the agent. It runs one Claude process per session.
 - `claude-hub vk VM` — asks the running hub to start an agent in a vk microVM.
+- `claude-hub upgrade` — asks the running hub to hand over to a new build.
+- `claude-hub version` — prints the build hash and the protocol version.
 
 ### Where a session runs
 
@@ -204,8 +206,10 @@ leave the daemon alive is not verified (see STEPS).
 - `--vk VM` (repeatable) starts an agent inside a vk microVM.
 - `--http ADDR` (default `127.0.0.1:8765`), token from `CLAUDE_HUB_TOKEN`,
   else from the hub file, else generated at startup. The hub prints the GUI URL with the token, and
-  writes `{url, token}` to `$XDG_RUNTIME_DIR/claude-hub.json` (mode 0600;
-  removed at exit, except after a handoff) so that a command on the host finds the running hub.
+  writes the **hub file**, `$XDG_RUNTIME_DIR/claude-hub.json` (mode 0600;
+  removed at exit, except after a handoff), so that a command on the host
+  finds the running hub: `{url, token, pid, build, binary, args}`, where
+  `args` are the options of the hub command.
 - `--orphan-timeout D` is passed to the agents that the hub starts in vk
   microVMs.
 - State is in memory: the connected agents, and a copy of each session log.
@@ -350,6 +354,42 @@ the old process; the new hub starts the agents of the launched-agents file
 again, and each one attaches to its daemon), and the hub's copy of the logs
 (the agents send them again).
 
+### Upgrade
+
+The hub starts its own successor, so that one click, or one command from a
+session, runs a new build:
+
+- `--upgrade-from PATH` names the binary of the next build. Default: the
+  path of the running binary (a build in place replaces the file; the
+  running process keeps the old one).
+- An upgrade is available when the hash of that file differs from the hash
+  of the running binary. `GET /api/version` reports it; the hub reads the
+  file again only when its size or modification time changed.
+- `POST /api/upgrade` (also `claude-hub upgrade`, and the "Restart on new
+  build" button of the GUI):
+  1. **Preflight.** The hub runs `PATH hub ARGS --check` (at most 10 s),
+     with its own options as `ARGS`. With `--check`, a hub parses and
+     checks its options, prints `ok` and exits: it shows that the file
+     runs and still accepts these options. On a failure, the hub answers
+     with the output and continues.
+  2. The hub starts `PATH hub ARGS` with its own environment, plus its
+     token in `CLAUDE_HUB_TOKEN`, and its own stdout and stderr: the log
+     continues in the same place. The new hub takes over as any hub does
+     (see "Hub handoff").
+  3. The call returns when the new hub has asked for the takeover, or with
+     the error if it ended first.
+- The request names no file: a holder of the token cannot make the hub run
+  another program than the one of `--upgrade-from`.
+- `claude-hub upgrade` then waits until the hub at the URL reports the new
+  build.
+
+`task upgrade` is the whole loop on the host: `go vet`, the tests, the
+build, then `claude-hub upgrade`.
+
+Under a process supervisor that follows the first process (a systemd
+service), restart the unit instead: the old hub exits, and the supervisor
+would end the new one.
+
 ### HTTP API
 
 All `/api/` calls need the token: cookie `claude_hub_token`, or
@@ -371,6 +411,8 @@ be a loopback name or address (protection against DNS rebinding).
 | `POST /api/sessions/{id}/stop` | | 204 |
 | `POST /api/vk` | `{vm, name, user, claude, orphan_timeout}` | `{agent}`, when the agent in the VM is connected |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. |
+| `GET /api/version` | | `{build, version, upgrade_from, upgrade_build, upgrade_available}`: this hub, and the file of `--upgrade-from`. |
+| `POST /api/upgrade` | | 202 `{build}`: the hub of the new build is taking over. 409: no upgrade is available, or one is in progress. 502: the preflight failed, with its output. |
 
 With `allow`, the tool runs with `updated_input`, or with the input of the
 request when `updated_input` is absent.
@@ -432,7 +474,8 @@ Allow/Deny buttons. A question of Claude is a form: one group per question
 with its options (radio buttons, or check boxes for `multiSelect`) and a
 free-text answer. A plan is shown as text with Approve/Reject. A `hub-html`
 block of a reply is shown as a view (see "Rendered views"), with its source. A text box sends messages. Interrupt, Stop and Resume
-buttons act on the selected session.
+buttons act on the selected session. A "Restart on new build" button
+appears in the side bar while an upgrade is available.
 
 ## Rejected alternatives
 
@@ -505,6 +548,13 @@ the stream-json protocol.
 21. `claude-hub vk --stop` ends the agent and its sessions, and the next
     hub does not start it again. A version 1 agent is not sent `shutdown`:
     the call fails with 409.
+
+22. With `--upgrade-from` on a file that differs from the running binary,
+    the hub reports an upgrade, and `claude-hub upgrade` replaces the hub by
+    a hub that runs that file, with the same options, on the same URL; a
+    session continues. With the same file, the call is refused.
+23. A file that fails the preflight is not started: the call returns its
+    output, and the hub continues.
 
 ## Open questions
 

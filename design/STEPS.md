@@ -180,3 +180,13 @@
   the whole process tree of the command, the daemon dies with the stream
   and the sessions end as before this step.
 - Status: done, real-vk check open.
+
+## 11. Upgrade command
+
+- Goal: acceptance criteria 22–23: one command, or one click, hands the
+  hub over to a new build with the same options.
+- Path: the hub records its options in the hub file and starts its own
+  successor (`POST /api/upgrade`) from the file of `--upgrade-from`, after
+  a preflight (`hub --check`); `claude-hub upgrade`, `task upgrade` and a
+  GUI button call it.
+- Status: planned.
