@@ -135,8 +135,21 @@ function updateHeader() {
 
 // The model and permission mode drop-downs of a live session. A drop-down
 // that has the focus is left alone: the user may be choosing.
-const MODEL_ALIASES = ["opus", "sonnet", "haiku"];
+// The aliases offered, in order, with the full name that each one resolves
+// to (update on a new model release). The current model shows as its alias
+// when it is that latest version.
+const MODEL_ALIASES = [
+  { alias: "fable", label: "Fable", latest: "claude-fable-5-2" },
+  { alias: "opus", label: "Opus", latest: "claude-opus-5-5" },
+  { alias: "sonnet", label: "Sonnet", latest: "claude-sonnet-5-5" },
+];
 const OTHER_MODEL = "__other__";
+
+function modelOption(value, label) {
+  const o = el("option", "", label);
+  o.value = value;
+  return o;
+}
 
 function updateConfigSelects(s) {
   const model = $("#model");
@@ -144,10 +157,11 @@ function updateConfigSelects(s) {
   model.hidden = mode.hidden = !s;
   if (!s) return;
   if (document.activeElement !== model) {
-    const names = [...new Set([s.model, ...MODEL_ALIASES].filter(Boolean))];
-    model.replaceChildren(...names.map((n) => el("option", "", n)), el("option", "", "Other…"));
-    model.lastChild.value = OTHER_MODEL;
-    model.value = s.model || "";
+    const known = MODEL_ALIASES.find((m) => m.latest === s.model || m.alias === s.model);
+    const options = MODEL_ALIASES.map((m) => modelOption(m.alias, m.label));
+    if (s.model && !known) options.unshift(modelOption(s.model, s.model));
+    model.replaceChildren(...options, modelOption(OTHER_MODEL, "Other…"));
+    model.value = known ? known.alias : s.model || "";
   }
   if (document.activeElement !== mode) mode.value = s.permission_mode || "default";
 }
