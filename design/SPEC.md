@@ -55,7 +55,10 @@ A local orchestrator for Claude Code sessions:
 - One static binary (`CGO_ENABLED=0`) for both the hub and the agent, so that
   it can be copied into a sandbox or a VM with no runtime.
 - Go standard library only. No third-party dependency.
-- The GUI is static HTML/JS embedded in the binary (`go:embed`), no build step.
+- The GUI is static HTML/JS embedded in the binary (`go:embed`), with no JS build
+  step. The one asset fetched before the build is Font Awesome Free (the icons),
+  pinned by version and sha256 (`task fontawesome`); the binary embeds it, so
+  the GUI loads nothing from the network.
 - The hub listens on localhost by default. Every API call and every agent
   connection needs the hub token.
 
@@ -106,7 +109,9 @@ everything else is derived from it: the pending permission prompts (a
 `session_title_changed`) and its active model (the last of: the `init` model, a main-thread non-synthetic
 `assistant` model, a successful `set_model` answer) and its permission mode
 (the last of: the `init` mode, a `system/status` mode, a successful
-`set_permission_mode` answer).
+`set_permission_mode` answer). Claude sends `init` only after the first
+user message: until then, the model and the permission mode are the ones
+of the start frame (empty when the user left Claude's defaults).
 
 ### Wire protocol (agent ⇄ hub)
 
@@ -118,16 +123,18 @@ frames are multiplexed by session id.
 | `hello` | agent → hub | `agent`, `token`, `host`, `claude`, `version`, `build`, `os`, `arch` | First frame. `claude`: the agent's default command. `version`: the protocol version of the agent (see below). `build`: a hash of the agent's binary (the first 16 characters of its SHA-256). `os`, `arch`: the platform of the agent. |
 | `welcome` | hub → agent | | Token accepted. |
 | `error` | hub → agent | `error` | Connection refused (bad token, name in use). The agent exits. |
-| `session` | agent → hub | `session`, `cwd`, `model`, `permission_mode` | After `welcome`: announces a session that the agent already has. |
-| `start` | hub → agent | `session`, `cwd`, `model`, `permission_mode`, `resume`, `claude` | Start a Claude process, with `claude` (split on spaces) instead of the default if set. |
+| `session` | agent → hub | `session`, `cwd`, `model`, `permission_mode`, `resume`, `claude`, `resumes` | After `welcome`: announces a session that the agent already has, with the fields of its `start`. |
+| `start` | hub → agent | `session`, `cwd`, `model`, `permission_mode`, `resume`, `claude`, `resumes` | Start a Claude process, with `claude` (split on spaces) instead of the default if set. `resume`: the Claude session id for `--resume`. `resumes`: the hub session that this one continues (see "Resume"); the agent only keeps it. |
 | `input` | hub → agent | `session`, `data` | One stream-json line for Claude's stdin. |
 | `stop` | hub → agent | `session` | Kill the Claude process. |
-| `event` | agent → hub | `session`, `seq`, `src`, `data` | One log entry. |
+| `event` | agent → hub | `session`, `seq`, `src`, `data`, `time` | One log entry. `time`: when the agent logged it, Unix milliseconds; absent from older agents, and from the entries of their log files. |
 | `shutdown` | hub → agent | | Kill the Claude processes and exit. Version 2. |
 | `upgrade` | hub → agent | `build` | Become the binary whose SHA-256 is `build`, and keep the sessions: see "Agent upgrade". Version 3. |
 | `need` | agent → hub | `build` | The agent does not have that binary: send it. Version 3. |
 | `blob` | hub → agent | `build`, `bytes`, `last` | The next part of the binary (base64 in JSON); `last` on the final part. Version 3. |
 | `error` | agent → hub | `error` | The agent could not do the last `upgrade`. Version 3. |
+| `list` | hub → agent | `request` | List the conversations of Claude's store: see "History". Version 4. |
+| `conversations` | agent → hub | `request`, `data`, `error` | The answer to `list`: `data` is `[{id, cwd, title, prompt, modified}]`, or `error` says why there is none. Version 4. |
 
 After `welcome`, the agent announces each of its sessions and sends its
 complete log again. The hub ignores the entries it already has (by `seq`).
@@ -151,6 +158,7 @@ that the agent does not know, with an error that names both versions.
 | 1 | `hello` to `event`. |
 | 2 | `version` and `build` in `hello`; `shutdown`. |
 | 3 | `os` and `arch` in `hello`; `upgrade`, `need`, `blob`, and `error` from the agent. |
+| 4 | `list` and `conversations`. |
 
 ### Agent
 
@@ -212,8 +220,8 @@ with a persistent disk):
 - `DIR/logs/NAME/SESSION.jsonl`, with `DIR` the `--state-dir` (default:
   `claude-hub` in the user cache directory) and `NAME` the agent name. The
   first line is `{"start": FRAME, "time": T}` (the `start` frame); each
-  other line is one log entry, `{"src": S, "data": D}`, appended when the
-  entry is made.
+  other line is one log entry, `{"src": S, "data": D, "ms": T}` (`T`: Unix
+  milliseconds), appended when the entry is made.
 - At startup, the agent loads the files of its name. A session with no
   `exit` entry lost its Claude process with the previous agent: the agent
   adds `{"type":"exit","code":-1,"error":"the agent restarted"}`. The hub
@@ -341,6 +349,99 @@ the list, `exited`.
   | `permission` | At least one other permission prompt is pending. |
   | `working` | A user message was sent and no `result` came after it. |
   | `idle` | Otherwise: Claude waits for a message. |
+
+### Resume
+
+An ended session does not start again: its log ends with the `exit` entry.
+`POST /api/sessions/{id}/resume` starts a **new** session that continues
+it:
+
+- on the same agent, in the same directory, with the same command;
+- with `resume` set to the Claude session id, so Claude keeps the
+  conversation;
+- with the last model and permission mode of the ended session;
+- with `resumes` set to the id of the ended session.
+
+Claude reports its session id in `init`, which comes after the first
+message. A session that was resumed and ended before that has no id of its
+own: the id (the `resume` of its start), the model and the mode then come
+from the session that it continues.
+
+The call is refused (409) when the session has not ended, when a session
+that continues it still runs (a second click), when its agent is not
+connected, and when there is no Claude session id (Claude never started).
+
+`resumes` is the link between the two sessions. It goes to the agent in
+`start`, comes back in `session` and is in the log file, so a new hub
+finds it again. An agent of an older build does not send it back: then the
+link lasts as long as the hub. `GET /api/sessions` reports it, and the GUI
+shows the sessions of a chain as one.
+
+### History
+
+Claude Code keeps every conversation on the machine where it ran, and
+`claude --resume ID` continues one. The hub lists these conversations, as
+`/resume` of the Claude CLI does, for all its agents.
+
+**The agent reads Claude's store.** On a `list` frame, the agent reads
+`CONFIG/projects/*/ID.jsonl`, where `CONFIG` is `$CLAUDE_CONFIG_DIR`, by
+default `~/.claude`: one file per conversation, one JSON entry per line.
+This is Claude's own format, not a documented interface, so the agent
+takes little from it and ignores what it does not know:
+
+| Field | From |
+|---|---|
+| `id` | The file name. |
+| `cwd` | The `cwd` of the first `user` or `assistant` entry. A resume must run there: Claude looks for a conversation in the store of its current directory. |
+| `title` | The last `custom-title` entry (`/rename`), else the last `ai-title` entry. |
+| `prompt` | The first 200 characters of the first message of the user. |
+| `modified` | The modification time of the file. |
+
+The agent reads the first and the last 256 KB of each file (Claude writes
+the title again near the end), and answers with the 200 conversations that
+changed last. A file with no message, and the file of a subagent, are not
+conversations.
+
+**The hub merges.** `GET /api/conversations` asks every connected agent
+(at most 5 s each) and returns
+`{conversations: [{agent, id, cwd, title, prompt, modified, session}], skipped: [{agent, error}]}`:
+
+- `agent` is the agent that holds the conversation.
+- `session` is the last hub session that ran this conversation on this
+  agent, if the hub knows one. The name that the hub knows for it replaces
+  the title.
+- The conversations that the hub has seen in a session and that no agent
+  listed are added, without `prompt` and `modified`: the ones of an agent
+  below version 4, and of an agent that is not connected.
+- The last changed come first; the ones with no date come last.
+- `skipped` names each connected agent that gave no list, with the reason
+  (its version, no answer, an error of the agent).
+
+**Resume from the list.** The GUI resumes a conversation on the agent that
+holds it:
+
+| The hub knows | The GUI does |
+|---|---|
+| A session that runs the conversation | Opens it. |
+| An ended session of the conversation | Sends the resume call for it (see "Resume"): the transcript continues. |
+| No session | `POST /api/sessions` with `{agent, cwd, resume: id}`. |
+
+**A Claude that does not know the conversation.** A resume is an ordinary
+`claude --resume ID`. When Claude does not find the conversation (it is on
+another machine, in the store of another user or of another directory, or
+its file was removed), Claude writes a `result` entry with `is_error` and
+`errors: ["No conversation found with session ID: ID"]`, with no `init`
+before it, and ends with status 1. The hub keeps this answer: a session
+that was started with `resume`, and that gets an error `result` before any
+`init`, has `resume_error` set to the `errors` of that entry. The hub does
+nothing else: the session is `exited`, as after any end of Claude. The GUI
+shows the session as "resume failed", and its transcript says which
+agent's Claude refused, with Claude's answer, the conversation id and the
+directory.
+
+Not covered: a sandbox wrapper that gives Claude another home directory
+than the agent's (the agent then lists a store that Claude does not see,
+and the resume fails as above).
 
 ### vk microVMs
 
@@ -529,6 +630,18 @@ session, runs a new build:
      the error if it ended first.
 - The request names no file: a holder of the token cannot make the hub run
   another program than the one of `--upgrade-from`.
+- **Revert.** After the preflight of an upgrade, the hub copies its own
+  running binary (`/proc/self/exe`: also after a build in place replaced
+  the file) to `--previous PATH` (default: `claude-hub/hub-previous` in
+  the user cache directory; empty: no revert), through a temporary file and
+  a rename. A failed copy is logged, and the upgrade goes on without a
+  revert. A revert is available when the hash of that file differs from
+  the running build. `POST /api/revert` (also `claude-hub upgrade
+  --revert`, and the "Revert to the previous build" link of the GUI) hands
+  over to that file as an upgrade does, but does not copy the running
+  binary: after a revert, the file of `--upgrade-from` is an upgrade
+  again, and there is no revert. The agents keep their build: the GUI
+  shows their upgrade icon, to the hub's build.
 - `claude-hub upgrade` then waits until the hub at the URL reports the new
   build.
 
@@ -551,7 +664,8 @@ be a loopback name or address (protection against DNS rebinding).
 | `GET /api/agents` | | `[{name, host, claude, sessions, version, build, os, arch, launched}]` |
 | `POST /api/agents/{name}/upgrade` | | `{build}`: the agent runs the hub's build and is connected again. 409 if its version is below 3 or its platform is not the hub's; 502 with the agent's error. |
 | `DELETE /api/agents/{name}` | | 204: the agent got `shutdown` and is removed from the launched-agents file. 404 if it is neither connected nor in the file; 409 if its version is below 2. |
-| `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, permission_mode, pending}]` |
+| `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, permission_mode, pending, resumes, resume, resume_error}]`. `resume`: the Claude session id that the session was started with. `resume_error`: Claude's answer when it did not know that conversation (see "History"). |
+| `GET /api/conversations` | | `{conversations, skipped}`: the past conversations of Claude on each agent (see "History"). |
 | `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume, claude}` | `{id}` |
 | `POST /api/sessions/{id}/messages` | `{text}` | 204 |
 | `POST /api/sessions/{id}/permissions/{request_id}` | `{allow, message, updated_input}` | 204 |
@@ -559,11 +673,13 @@ be a loopback name or address (protection against DNS rebinding).
 | `POST /api/sessions/{id}/permission-mode` | `{mode}` | 204; 400 for an unknown mode. Claude's answer is in the log. |
 | `POST /api/sessions/{id}/model` | `{model}` | 204; Claude's answer (full name, or an error) is in the log. |
 | `POST /api/sessions/{id}/stop` | | 204 |
+| `POST /api/sessions/{id}/resume` | | `{id}`: the new session, which continues the ended one (see "Resume"). 409 if the session has not ended, is already continued by a session that runs, has no Claude session id, or if its agent is not connected. |
 | `POST /api/sessions/{id}/move` | `{agent}` | `{id}`: the new session, on that agent, which resumes the Claude session. 409 if the session has no Claude session id yet. |
 | `POST /api/vk` | `{vm, name, user, claude, orphan_timeout}` | `{agent}`, when the agent in the VM is connected |
-| `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. |
-| `GET /api/version` | | `{build, version, upgrade_from, upgrade_build, upgrade_available}`: this hub, and the file of `--upgrade-from`. |
+| `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. Each one is `{seq, src, data, time}`; `time` (Unix milliseconds) is absent if the agent did not give it. |
+| `GET /api/version` | | `{build, version, upgrade_from, upgrade_build, upgrade_available, previous_build, revert_available, os, arch}`: this hub, the file of `--upgrade-from`, and the file of `--previous`. |
 | `POST /api/upgrade` | | 202 `{build}`: the hub of the new build is taking over. 409: no upgrade is available, or one is in progress. 502: the preflight failed, with its output. |
+| `POST /api/revert` | | As `POST /api/upgrade`, to the build of `--previous`. 409: no revert is available, or an upgrade is in progress. |
 
 With `allow`, the tool runs with `updated_input`, or with the input of the
 request when `updated_input` is absent.
@@ -614,19 +730,124 @@ dependency.
 
 ### GUI
 
-`index.html` + `app.js` + `style.css`. A side bar lists agents and sessions
-with their state (refreshed every 2 s), so that the sessions that wait for
-the user are visible at a glance, and a "+ New session…" button that opens
-a dialog with the session options. Its "Claude command" field starts with
-the `--claude` of the chosen agent; Resume reuses the session's command. The main pane
+`index.html` + `app.js` + `style.css`. A side bar lists the agents, each
+with its sessions, with their state (refreshed every 2 s), so that the
+sessions that wait for the user are visible at a glance. Each agent is a
+group: its head (name, the number of waiting sessions as a badge, the
+number of running ones) folds it, and the folded groups are kept in this
+browser; showing a session opens its group. An open group has the running
+sessions, the ended ones (folded, "3 ended sessions"), and a toolbar:
+History… (with a clock), + New… and ⚙ (the details). An agent that is not
+connected but has sessions has a group too, with History… only. A session
+row has its name, its directory if it has a name, its state, its model and
+mode; its id is in the tooltip. With a mouse, the toolbar buttons are sized
+to their text; on a touch screen (`pointer: coarse`), every target is 44 px
+at least (48 px for the rows and group heads), the toolbar buttons share the
+width, and what needed hovering shows (the block buttons of the transcript).
+"+ New…" opens a dialog with the session options, for a session on that agent. The
+agent can be changed there: its picker stands apart, above the options.
+The Directory field suggests the directories of the agent's sessions and
+past conversations, the most recent first. The "Claude command" field, under
+"Advanced", starts with the `--claude` of the chosen agent; a conversation
+is resumed from History, not from this dialog. With no session selected,
+the main pane is a start page: the agents with their History… and + New…
+buttons, and the 8 most recent past conversations with Open or Resume. The main pane
 shows the transcript of the selected session: user and assistant text, tool
-calls, tool results, turn results with cost, and permission prompts with
-Allow/Deny buttons. A question of Claude is a form: one group per question
+calls, tool results, turn results, and permission prompts with
+Allow/Deny buttons. Each block has the time of its entry as a tooltip.
+Consecutive tool calls, results and thinking fold into one block ("5 tool
+calls · 1 error · last: Bash: go test"), closed by default. Claude reports
+the cost of its process so far in each result: a turn result shows the
+cost of the turn and of the session (the parts that it resumes included),
+and the header shows the session's. While Claude works, the transcript
+shows for how long, since the last message. Deny, Reject and Decline open a
+field for the reason in the card (Enter sends it, Escape cancels).
+Confirmations (End session, agent Upgrade and Stop, revert) and the
+"Other…" model are in-page dialogs, and errors are notices in a corner
+that go away by themselves: no `alert`, `confirm` or `prompt`. End session
+asks for a confirmation.
+
+Keyboard: Ctrl+K (⌘K) opens a session picker with a filter (Up/Down,
+Enter); Alt+Up/Down shows the previous or next session of the side bar;
+`/` puts the focus in the text box; Ctrl+. (⌘. on macOS) interrupts Claude
+when no dialog is open, also from the text box. Escape keeps its browser
+meaning (it closes a dialog, the drawer, or the reason of a denial): it
+does not interrupt. Shift+Escape is not usable: Chrome and Firefox keep it
+for their task manager. The session rows take
+the focus (Tab), and Enter or Space shows one. The side bar lists these
+shortcuts at its bottom.
+
+Side bar: on a wide window, its right edge resizes it (220 to 480 px; a
+double-click gives the default width back), and « or Ctrl+B collapses it
+to a rail of one mark per session (the name as tooltip; a waiting session
+still stands out). The width and the rail are kept in this browser. On a
+narrow window (< 760 px), it is a drawer over the transcript: the ☰ button
+of the header (with the number of waiting sessions) or Ctrl+B opens it;
+choosing a session, Escape or a click beside it closes it. The state of a
+session is a shape as well as a colour: a filled circle (waits for a
+message), a spinning ring (working), a triangle (waits for the user), a
+dashed ring (agent disconnected), a dash (ended). A question of Claude is a form: one group per question
 with its options (radio buttons, or check boxes for `multiSelect`) and a
 free-text answer. A plan is shown as text with Approve/Reject. A `hub-html`
 block of a reply is shown as a view (see "Rendered views"), with its source. A text box sends messages. Interrupt, Stop and Resume
-buttons act on the selected session. A "Restart on new build" button
-appears in the side bar while an upgrade is available.
+buttons act on the selected session. Resume, for an ended session, sends
+the resume call (see "Resume"). The GUI shows a session and the sessions
+that it continues (`resumes`) as one: one item in the side bar, and one
+transcript, the oldest part first. A "View all past conversations…" link
+in the side bar opens the list of the past conversations (see "History"),
+with a filter: each row has the name or the first message, the agent, the
+directory, the age and the id, and a Resume or Open button. The
+"History…" button of an agent, and `/resume` typed in the text box
+(Claude has no `/resume` in this mode, so the GUI does not send it; the
+agent of the selected session), open the same list for one agent, with a
+link to all the agents, and from there a link back to that agent. A "Restart on new build" button
+appears in the side bar while an upgrade is available, and a "Revert to
+the previous build" link while a revert is available (it asks for a
+confirmation). The GUI asks `GET /api/version` every 2 s (every 300 ms
+after its own upgrade or revert): when another build than the one of
+its first answer serves, the page reloads, so it runs the code of the new
+build whatever started the handoff (the GUI, `claude-hub upgrade`, another
+page). It waits while a dialog is open. The selected session is in the URL,
+and the unsent texts go through the session storage. The GUI files are
+served with `Cache-Control: no-cache`.
+
+A session that waits for the user (state `permission` or `question`)
+keeps its place in the side bar, but stands out: a tinted row with an
+orange bar, a bold name and state, a pulsing dot. The page title starts
+with the number of waiting sessions, "(2) claude-hub", and the page icon
+shows it as a badge. A link in the side bar, while the browser has not
+answered yet (and only in a secure context: `localhost`, HTTPS), asks for
+browser notifications; then a session that starts to wait gives one,
+unless it is the one shown in a visible page. A click on it shows the
+session. The waiting sessions of the first list after a load give none.
+
+When the side bar polls fail twice in a row (4 s: a handoff makes one
+fail at most), a banner says that the hub does not answer until a poll
+succeeds. What needs the hub is greyed out and does not react: the agents,
+the session list, the header actions, the request cards, Interrupt,
+History, upgrade and revert. What the page does alone still works: typing,
+scrolling, copy, the Markdown source, hiding an ended session. A message
+sent meanwhile (Send becomes Queue, and a send that fails to reach the hub
+does the same) waits in the page, shown dashed in the transcript with
+Cancel; when the hub answers again, the queued messages go in order. One
+for a session that is no longer running goes back to its text box, with a
+notice. Permission answers and the other actions are not queued: their
+request or state may be stale.
+
+The side bar has no Upgrade or Stop button: they are in the details (⚙).
+While an agent runs another build than the hub, its group shows "Update
+available" (a click opens the details) and its ⚙ a dot; when some agents
+can be upgraded, the side bar has "Upgrade all agents (N)", which asks for
+one confirmation and upgrades them one after the other. The details are a
+dialog with the agent's host, platform, build (and the hub's, if it
+differs), protocol version, Claude command and whether the hub launched
+it; Upgrade under them (highlighted when the agent is behind); its running
+sessions (a click opens one); and Stop apart, in red, in a "Danger zone". Upgrade (`POST
+/api/agents/{name}/upgrade`) and Stop (`DELETE /api/agents/{name}`) ask for
+a confirmation first. A button is disabled, with the reason as its
+tooltip, when the action cannot work: an agent too old for it, upgrade to
+another platform than the hub's (`os`, `arch` of `GET /api/version`), or
+upgrade of an agent that already runs the hub's build.
 
 ## Rejected alternatives
 
@@ -703,7 +924,10 @@ the stream-json protocol.
 22. With `--upgrade-from` on a file that differs from the running binary,
     the hub reports an upgrade, and `claude-hub upgrade` replaces the hub by
     a hub that runs that file, with the same options, on the same URL; a
-    session continues. With the same file, the call is refused.
+    session continues. With the same file, the call is refused. Then
+    `claude-hub upgrade --revert` replaces it by a hub of the previous
+    build; the session continues, the upgrade is available again, and a
+    second revert is refused.
 23. A file that fails the preflight is not started: the call returns its
     output, and the hub continues.
 
@@ -731,7 +955,33 @@ the stream-json protocol.
 30. An agent that starts again with the same state directory announces the
     sessions of the previous process as `exited`, with their logs.
 
+31. The resume call starts a session on the same agent, in the same
+    directory, with the Claude session id, the model and the permission
+    mode of the ended one, also when that one ended before its first
+    message. The new session names the ended one, and a new hub gets the
+    link from the agent. A session that runs, or that has no Claude
+    session id, is not resumed.
+
+32. The agent lists the conversations of Claude's store: the directory,
+    the name (the user's before Claude's), the first message of the user,
+    the last changed first, and at most 200; also for a long file, of
+    which it reads the two ends. The hub returns them with the agent's
+    name, adds the conversations of its own sessions, names the session
+    of a conversation, and names the agents that gave no list. A
+    conversation of the list is resumed by a start with its id and
+    directory.
+33. When Claude answers a resume with an error before `init`, the session
+    has `resume_error` with Claude's answer. An error of a later turn, and
+    an error in a session with no `resume`, do not set it.
+
 ## Open questions
+
+- What the hub does when Claude does not know the conversation of a
+  resume. Today it only reports it (`resume_error`).
+- Resume a conversation on another agent than the one that holds it (the
+  store would have to be copied).
+- The Claude configuration directory of an agent whose Claude runs in a
+  sandbox with another home.
 
 - A message from a view back to the session (for example a form result).
 - A switch to render views without scripts.
