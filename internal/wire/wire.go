@@ -24,12 +24,15 @@ const (
 	Upgrade = "upgrade" // hub -> agent: become the binary of hash Build, in place
 	Need    = "need"    // agent -> hub: send the binary of hash Build
 	Blob    = "blob"    // hub -> agent: a part of that binary
+	// Version 4.
+	List          = "list"          // hub -> agent: list the conversations of Claude's store
+	Conversations = "conversations" // agent -> hub: the answer to list, in Data ([]Conversation), or Error
 )
 
 // Version is the protocol version of this build: see "Versions" in
 // design/SPEC.md. The protocol changes only by addition, and a receiver
 // ignores what it does not know. An agent that sends no version has 1.
-const Version = 3
+const Version = 4
 
 // Sources of a log entry (Frame.Src).
 const (
@@ -61,6 +64,17 @@ type Frame struct {
 	Bytes          []byte          `json:"bytes,omitempty"` // blob: the next part of the binary
 	Last           bool            `json:"last,omitempty"`  // blob: the final part
 	Error          string          `json:"error,omitempty"`
+	Request        string          `json:"request,omitempty"` // list, conversations: the hub's name for the request
+}
+
+// Conversation is one conversation of Claude's own store on the agent's
+// machine: what `claude --resume ID`, run in Cwd, can continue.
+type Conversation struct {
+	ID       string `json:"id"`                 // the Claude session id
+	Cwd      string `json:"cwd"`                // the directory of the conversation
+	Title    string `json:"title,omitempty"`    // its name (/rename), else Claude's own title
+	Prompt   string `json:"prompt,omitempty"`   // the start of the first user message
+	Modified string `json:"modified,omitempty"` // last change, RFC 3339 in UTC
 }
 
 // MaxLine is the largest frame or stream-json line accepted (tool results can be big).

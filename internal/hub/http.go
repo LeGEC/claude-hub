@@ -114,6 +114,7 @@ func (h *Hub) Handler() http.Handler {
 		writeJSON(w, map[string]string{"id": id})
 	})
 	mux.HandleFunc("GET /api/sessions/{id}/events", h.serveEvents)
+	mux.HandleFunc("GET /api/conversations", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Conversations()) })
 	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Version()) })
 	mux.HandleFunc("POST /api/upgrade", func(w http.ResponseWriter, r *http.Request) {
 		hash, err := h.Upgrade()

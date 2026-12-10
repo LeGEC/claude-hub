@@ -357,6 +357,8 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 			if path != "" && a.upgradeWith(conn, path) {
 				return errUpgrade
 			}
+		case wire.List:
+			go answerList(conn, f.Request) // it reads files: not in the frame loop
 		case wire.Shutdown:
 			a.Close() // while connected: the hub gets the exit entries
 			return errShutdown

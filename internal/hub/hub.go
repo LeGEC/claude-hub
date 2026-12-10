@@ -68,6 +68,9 @@ type agentConn struct {
 	os, arch   string      // the platform of the agent, from hello
 	asked      atomic.Bool // the hub asked it to upgrade
 	sending    atomic.Bool // the hub sends it a binary
+
+	// lists: list request -> where its answer goes. Guarded by Hub.mu.
+	lists map[string]chan wire.Frame
 }
 
 // Entry is one item of a session log. The agent numbers the entries.
@@ -298,6 +301,14 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 			h.mu.Unlock()
 		case wire.Need:
 			h.sendBinary(a, f.Build)
+		case wire.Conversations:
+			h.mu.Lock()
+			ch := a.lists[f.Request]
+			delete(a.lists, f.Request)
+			h.mu.Unlock()
+			if ch != nil {
+				ch <- f
+			}
 		case wire.Error:
 			select {
 			case a.errs <- f.Error:
