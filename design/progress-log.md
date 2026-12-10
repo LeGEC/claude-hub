@@ -125,3 +125,24 @@
   holds nothing of the other work.
 - Browser check: the first headless run printed no DOM (cold start of the
   browser); the next ones did.
+
+## 2026-12-10 — Rollback of a failed handoff
+
+- A mistake in the commits of the upgrade step: `git add` of whole files
+  took in the Font Awesome work of the other session (README, SPEC,
+  `web_test.go`). Corrected by a commit that removes it from the history
+  and leaves the working tree as it was. From there on, every shared file
+  is staged as "staged version + my edit" (`/tmp/claude-stage.py`).
+- Design point found while writing the spec: the old hub cannot tell a new
+  hub that crashed from one that the user stopped, or that handed over to a
+  third hub. Without the `release` message, Ctrl-C on a new hub would bring
+  the old one back. Second point: a downgrade to a build that sends no
+  `ready` would be killed after 15 s; the takeover request now carries a
+  version, and the old hub watches only version 2.
+- The first unit test run hung: the existing tests did not send `ready`,
+  so the helper took the listeners back and blocked on a full channel.
+- e2e: the rollback worked at the first run. The only failure was the test
+  itself, which waited for the exit of a hub that was in its 30 s
+  probation.
+- The hub command was linear; it now has a loop around the serving part.
+  The hub object, with the logs, lives across the loop.

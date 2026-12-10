@@ -208,8 +208,20 @@
 
 - Goal: acceptance criteria 24–26: a new build that fails after the
   takeover does not end the service.
-- Path: the old hub keeps the duplicates of its listeners and watches the
-  new hub on the control connection: `ready` within 15 s, then a probation;
-  on a failure it ends the new hub and serves again from the duplicates.
-  `release` tells an orderly end from a crash.
-- Status: planned.
+- Done: `handoff.Successor` (`Watch`: `ready` within 15 s, then the
+  probation; `TakeBack`: end the new hub, listeners from the duplicates),
+  `Takeover.Ready` and `Release`, `version` in the takeover request. The
+  hub command serves in a loop (`hubRun.serve`): after a take back it
+  locks, listens on the same sockets and serves again. `hub --probation`.
+- Verified:
+  - `internal/handoff`: `TestWatch` (no version, closed before ready,
+    silent, closed in the probation, release, probation over).
+  - e2e, with a "bad hub" process that takes the listeners and fails:
+    `TestRollbackBeforeReady` (ends, or stays silent and is killed; the old
+    hub serves the same session on the same URL, then hands over to a good
+    hub), `TestRollbackInProbation`, `TestReleaseEndsOldHub`,
+    `TestSignalDuringProbation`.
+  - `go test -race -count=2 ./...` passes; macOS cross-build passes.
+- Not covered: a new hub that hangs (SPEC, open questions); the launched
+  agents after a take back (same code as at startup, no test).
+- Status: done.

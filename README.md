@@ -34,6 +34,11 @@ options, and the new hub takes over. The GUI shows a "Restart on new build"
 button while the binary on disk differs from the running one. With
 `hub --upgrade-from PATH`, the next build is read from another file.
 
+A build that fails does not end the service: the old hub watches the new
+one (15 s to serve, then `--probation`, 1 minute), and if the new hub
+ends without saying so, the old hub takes the sockets back and serves
+again, with the same sessions.
+
 The agents that the hub starts (`--launch`, `--vk`) keep their sessions
 when the hub stops: each one is a daemon, and the next hub attaches to it
 again. `claude-hub vk --stop VM` ends one; it also ends by itself after

@@ -73,3 +73,14 @@
   scripts ran. The first run can print nothing.
 - In a shell pattern, `?` matches any character: `${URL%%/?*}` does not
   cut at `/?`. Write `/\?*`.
+- Another Claude session can work in the same tree. `git add FILE` then
+  takes its changes too. Look at `git status` before each commit, and stage
+  a shared file as "staged version + this edit" (see the entry on
+  `git update-index`).
+- To test a hub that fails after a takeover, the peer must be another
+  process: the old hub kills the process at the other end of the control
+  connection, which in a single-process test is the test itself (`kill`
+  spares its own pid, so the unit tests are safe).
+- With a probation, a hub that handed over exits later: `startHub` gives
+  `--probation 200ms`; a test that waits for that exit must not give a
+  long one.
