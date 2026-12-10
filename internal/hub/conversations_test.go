@@ -16,21 +16,9 @@ func versionAgent(t *testing.T, h *Hub, name string, v int) *wire.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The hub sends welcome before it registers the agent.
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		h.mu.Lock()
-		a := h.agents[name]
-		if a != nil {
-			a.version = v
-		}
-		h.mu.Unlock()
-		if a != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("agent %s not registered", name)
-		}
-	}
+	h.mu.Lock()
+	h.agents[name].version = v
+	h.mu.Unlock()
 	return c
 }
 

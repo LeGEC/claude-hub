@@ -53,7 +53,19 @@ func fakeAgent(t *testing.T, h *Hub, name string, launched bool) (*wire.Conn, er
 	if f.Type != wire.Welcome {
 		return nil, errors.New(f.Error)
 	}
-	return c, nil
+	// The hub sends welcome before it registers the agent: wait for it, so
+	// that the test can use the agent at once.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		h.mu.Lock()
+		registered := h.agents[name] != nil
+		h.mu.Unlock()
+		if registered {
+			return c, nil
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("agent %s not registered", name)
+		}
+	}
 }
 
 func sessionInfo(h *Hub, id string) SessionInfo {
