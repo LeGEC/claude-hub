@@ -70,6 +70,9 @@ func fakeClaude() int {
 		}
 		text := msg.Message.Content
 		switch {
+		case text == "garbage":
+			_, _ = os.Stdout.WriteString("this is not JSON\n")
+			say("after garbage")
 		case text == "sleep":
 			select {}
 		case strings.HasPrefix(text, "tool:"):
@@ -357,6 +360,17 @@ func TestStop(t *testing.T) {
 	if len(sessions) != 1 || sessions[0].Status != "exited" {
 		t.Errorf("sessions = %+v", sessions)
 	}
+}
+
+// Non-JSON output from claude is kept as an agent_text entry.
+func TestNonJSONOutput(t *testing.T) {
+	e := newEnv(t)
+	e.runAgent("host", fakeClaudeCmd())
+	id := e.startSession("host")
+	s := e.events(id)
+	e.send(id, "garbage")
+	s.waitFor(`"agent_text"`, "this is not JSON")
+	s.waitFor("after garbage")
 }
 
 // AC1: a claude command that cannot start gives an exit entry with the error.
