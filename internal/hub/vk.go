@@ -114,13 +114,17 @@ func (h *Hub) vkInstall(o VKOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	exe, err := os.Executable()
+	// The file that runs, which has that hash: after a build in place,
+	// the binary's path holds the next build.
+	self, err := os.Open("/proc/self/exe")
 	if err != nil {
-		return "", err
-	}
-	self, err := os.Open(exe)
-	if err != nil {
-		return "", err
+		exe, eerr := os.Executable()
+		if eerr != nil {
+			return "", eerr
+		}
+		if self, err = os.Open(exe); err != nil {
+			return "", err
+		}
 	}
 	defer self.Close()
 	ictx, cancelInstall := context.WithTimeout(h.cfg.Context, vkTimeout)
