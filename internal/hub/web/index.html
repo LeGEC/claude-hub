@@ -1,1 +1,54 @@
-<!doctype html><title>claude-hub</title><link rel="stylesheet" href="style.css"><script src="app.js"></script>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>claude-hub</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<aside>
+  <h1>claude-hub</h1>
+  <section>
+    <h2>Agents</h2>
+    <ul id="agents"></ul>
+  </section>
+  <section>
+    <h2>New session</h2>
+    <form id="new-session">
+      <label>Agent <select name="agent" required></select></label>
+      <label>Directory <input name="cwd" placeholder="agent's working directory"></label>
+      <label>Model <input name="model" list="models" placeholder="default"></label>
+      <datalist id="models"><option value="opus"><option value="sonnet"><option value="haiku"></datalist>
+      <label>Permissions
+        <select name="permission_mode">
+          <option value="">default</option>
+          <option>acceptEdits</option>
+          <option>plan</option>
+          <option>auto</option>
+          <option>dontAsk</option>
+          <option>bypassPermissions</option>
+        </select>
+      </label>
+      <label>Resume <input name="resume" placeholder="claude session id (optional)"></label>
+      <button>Start</button>
+    </form>
+  </section>
+  <section>
+    <h2>Sessions</h2>
+    <ul id="sessions"></ul>
+  </section>
+</aside>
+<main>
+  <header id="session-header"><span id="session-title">No session selected</span>
+    <span class="actions"><button id="resume" hidden>Resume</button><button id="stop" hidden>Stop</button></span>
+  </header>
+  <div id="transcript"></div>
+  <form id="composer">
+    <textarea name="text" rows="3" placeholder="Message Claude (Enter to send, Shift+Enter for a new line)" disabled></textarea>
+    <button disabled>Send</button>
+  </form>
+</main>
+</body>
+</html>
