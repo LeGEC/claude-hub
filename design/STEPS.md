@@ -19,5 +19,21 @@
 
 ## 2. Web GUI
 
-- Goal: acceptance criterion 7, and a usable GUI.
-- Status: planned.
+- Goal: a usable GUI (acceptance criterion 7).
+- Done: `internal/hub/web/` (index.html, app.js, style.css): agents and
+  sessions side bar (polled every 2 s), new-session form (agent, directory,
+  model, permission mode, resume), transcript (user/assistant text, tool
+  calls and results, thinking, turn cost, permission cards with Allow/Deny),
+  Stop and Resume buttons, composer.
+- Verified: `TestWebAssets` (main elements present, `node --check app.js`),
+  `TestGUIServed`. Not verified in a browser (no browser in the dev VM).
+- Status: done.
+
+## 3. Smoke test against the real claude
+
+- Goal: the protocol assumptions hold for the real CLI.
+- Done: manual run of the static binary with `claude-bin` 2.1.322 and
+  haiku: hub + unix agent, message, permission prompt allowed through the
+  API, file created, reply, stop. Then `--launch` (stdio agent) with
+  `resume`: the resumed session remembers the first one.
+- Status: done (manual; costs a few API cents, so it is not an automated test).

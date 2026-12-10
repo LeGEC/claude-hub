@@ -13,3 +13,10 @@
   then wire/agent/hub/cli. All tests passed on the first run, also with
   `-race`. The SSE handler first blocked until the first log entry; it now
   sends the headers at once.
+- Step 2: GUI test failed on the placeholder (missing elements), passes
+  with the GUI. No browser in the dev VM: GUI checked only for structure
+  and JS syntax.
+- Step 3: smoke test with the real claude (haiku) passed: permission
+  allow, stop, stdio launch, resume. Real claude also echoes
+  `control_response` lines (from `--replay-user-messages`); the GUI ignores
+  them.
