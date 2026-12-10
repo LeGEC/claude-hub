@@ -13,7 +13,7 @@ func TestWebAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{`id="agents"`, `id="sessions"`, `id="new-session"`, `id="new-session-open"`, `<dialog id="new-session-dialog"`, `name="claude"`, `id="transcript"`, `id="composer"`, `id="interrupt"`, `id="stop"`, `id="resume"`, `id="requests"`, `src="markdown.js"`} {
+	for _, id := range []string{`id="agents"`, `id="sessions"`, `id="new-session"`, `id="new-session-open"`, `<dialog id="new-session-dialog"`, `name="claude"`, `id="transcript"`, `id="composer"`, `id="interrupt"`, `id="stop"`, `id="resume"`, `id="requests"`, `id="upgrade"`, `src="markdown.js"`} {
 		if !strings.Contains(string(index), id) {
 			t.Errorf("index.html lacks %s", id)
 		}
@@ -55,5 +55,25 @@ func TestViewContainment(t *testing.T) {
 	New(Config{Token: "tok"}).Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://localhost/", nil))
 	if got := rec.Header().Get("Content-Security-Policy"); got != "frame-src 'none'" {
 		t.Errorf("Content-Security-Policy = %q", got)
+	}
+}
+
+// The icons come from Font Awesome, downloaded by `task fontawesome` and
+// embedded: the GUI links its style sheets, and their fonts are there.
+func TestFontAwesomeEmbedded(t *testing.T) {
+	index, err := webFS.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, css := range []string{"fontawesome.min.css", "solid.min.css", "regular.min.css"} {
+		if !strings.Contains(string(index), `href="fontawesome/css/`+css+`"`) {
+			t.Errorf("index.html does not link %s", css)
+		}
+	}
+	for _, f := range []string{"VERSION", "LICENSE.txt", "css/fontawesome.min.css", "css/solid.min.css", "css/regular.min.css",
+		"webfonts/fa-solid-900.woff2", "webfonts/fa-regular-400.woff2"} {
+		if _, err := webFS.ReadFile("web/fontawesome/" + f); err != nil {
+			t.Errorf("%v: run `task fontawesome` before the build", err)
+		}
 	}
 }

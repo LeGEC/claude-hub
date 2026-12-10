@@ -632,6 +632,37 @@ $("#resume").onclick = async () => {
   }
 };
 
+// --- Upgrade: the hub hands over to a new build of claude-hub ---
+
+async function refreshVersion() {
+  try {
+    const v = await api("GET", "/api/version");
+    const button = $("#upgrade");
+    button.hidden = !v.upgrade_available;
+    button.title = v.upgrade_available
+      ? `The hub runs build ${v.build}. Start build ${v.upgrade_build} (${v.upgrade_from}) in its place; the sessions continue.`
+      : "";
+  } catch (err) {
+    // The hub is restarting: the next call tells.
+  }
+}
+
+$("#upgrade").onclick = async () => {
+  const button = $("#upgrade");
+  button.disabled = true;
+  try {
+    await api("POST", "/api/upgrade");
+  } catch (err) {
+    report(err);
+  } finally {
+    button.disabled = false;
+    refreshVersion();
+  }
+};
+
+refreshVersion();
+setInterval(refreshVersion, 5000);
+
 refresh().then(() => {
   const id = location.hash.slice(1);
   if (id && sessions.some((s) => s.id === id)) select(id);

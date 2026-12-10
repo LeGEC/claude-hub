@@ -38,6 +38,8 @@ li { padding: 6px 8px; border-radius: 6px; }
 .actions { display: flex; gap: 8px; align-items: center; flex-shrink: 0; margin-left: 12px; }
 .actions select { font: inherit; padding: 3px 4px; border: 1px solid var(--btn-border); border-radius: 6px; color: var(--fg); background: var(--surface); }
 #new-session-open { width: 100%; margin-top: 16px; }
+#upgrade { width: 100%; margin-bottom: 4px; border-color: var(--perm-border); }
+#upgrade[hidden] { display: none; }
 #new-session-dialog { width: min(440px, 90vw); padding: 16px; border: 1px solid var(--border); border-radius: 8px; color: var(--fg); background: var(--surface); }
 #new-session-dialog::backdrop { background: rgb(0 0 0 / .35); }
 #new-session-dialog h2 { margin-top: 0; }
