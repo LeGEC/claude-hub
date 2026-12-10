@@ -153,10 +153,10 @@ not checked.
   (repeatable). `--launch NAME=COMMAND` (repeatable) starts an agent with the
   wire protocol on its stdin/stdout.
 - `--vk VM` (repeatable) starts an agent inside a vk microVM.
-- `--http ADDR` (default `127.0.0.1:8765`), token from `CLAUDE_HUB_TOKEN` or
-  generated at startup. The hub prints the GUI URL with the token, and
+- `--http ADDR` (default `127.0.0.1:8765`), token from `CLAUDE_HUB_TOKEN`,
+  else from the hub file, else generated at startup. The hub prints the GUI URL with the token, and
   writes `{url, token}` to `$XDG_RUNTIME_DIR/claude-hub.json` (mode 0600;
-  removed at exit) so that a command on the host finds the running hub.
+  removed at exit, except after a handoff) so that a command on the host finds the running hub.
 - State is in memory: the connected agents, and a copy of each session log.
 - The state of a session is derived:
 
@@ -193,6 +193,71 @@ same call starts the agent again after it ended (VM restart).
 `claude-hub vk [--hub URL] [--name N] [--user U] [--claude C] VM` sends
 `POST /api/vk`. Without `--hub`, the URL and token come from the hub file;
 with it, the token comes from `CLAUDE_HUB_TOKEN`.
+
+### Hub handoff
+
+A new hub takes over from a running hub, for example to run a new build. It
+receives the running hub's listening sockets, so no connection attempt fails
+during the change: new connections wait in the kernel backlog of the same
+socket. The agents that connect with `unix:` or `tcp:` connect again, now to
+the new hub, and keep their sessions. The browser's event streams reconnect
+to the same URL.
+
+The two hubs talk on a **control socket**: a unix socket,
+`--control PATH` (default `$XDG_RUNTIME_DIR/claude-hub.ctl`, mode 0600;
+`--control ''`, or no `XDG_RUNTIME_DIR`, turns handoff off). It is a separate
+socket, not the HTTP or the agent socket, because:
+
+- listening sockets pass from one process to another as file descriptors
+  (`SCM_RIGHTS`), and only a unix socket carries them; the HTTP listener is
+  TCP, and an agent listener can be TCP or absent;
+- the agent socket speaks the wire protocol and the HTTP socket speaks HTTP:
+  neither must learn a second protocol;
+- one fixed path per hub, whatever its listeners are, is also the liveness
+  probe for a stale hub.
+
+The protocol is newline-delimited JSON on one connection:
+
+| Message | Direction | Meaning |
+|---|---|---|
+| `{"op":"takeover","token":T}` | new → running | Request. `T` must be the running hub's token. |
+| `{"error":E}` | running → new | Refused (bad token). The running hub continues. |
+| `{"op":"listeners","names":[...]}` + the descriptors | running → new | The listeners, in the order of `names`. |
+| `{"op":"done"}` | running → new | The running hub has drained; the new hub can serve. |
+
+A listener's name is its option as given on the command line: `http:ADDR`,
+`agents:unix:PATH`, `agents:tcp:ADDR`, and `control`.
+
+The running hub, on a takeover with the right token:
+
+1. Stops accepting: it duplicates the descriptor of each listener (HTTP,
+   agents, control), then closes the listener. A unix socket file is not
+   removed.
+2. Sends the descriptors.
+3. Drains: it ends its event streams, waits for the other HTTP requests in
+   progress (at most 10 s), then closes its agent connections. The agents
+   that it launched (`--launch`, `--vk`, `POST /api/vk`) end with it, with
+   their sessions.
+4. Sends `done`, leaves the hub file to the new hub, and exits with status 0.
+
+The new hub, at startup, connects to the control socket and sends a
+takeover request, then:
+
+| Outcome | Action |
+|---|---|
+| No socket file, or connection refused | No hub runs: remove the stale file and start normally. |
+| `listeners` | Wait for `done` (at most 30 s), then use each inherited listener whose name matches one of its own options; close the others; listen on the rest itself. |
+| `error` | Exit with the error. |
+| No answer within 2 s | The hub is stale: forced takeover. Send `SIGTERM` to its process (the peer of the control connection, `SO_PEERCRED`; only if it has our user id and is not us), then `SIGKILL` 2 s later if it still runs. Remove the socket files and listen; a TCP listen is retried for 5 s while the port is released. |
+
+The token of the new hub is `CLAUDE_HUB_TOKEN`, else the token in the hub
+file, else a new one. So a hub started again with no environment keeps the
+token, the GUI cookie stays valid, and the agents connect again. The hub
+file and the control socket are both private to the user: whoever can read
+the token can already control the hub.
+
+Not handed over: the launched agents (their stdio pipes belong to the old
+process), and the hub's copy of the logs (the agents send them again).
 
 ### HTTP API
 
@@ -322,6 +387,15 @@ the stream-json protocol.
     attributes, policy header. The isolation itself: by hand in a browser.)
 13. A session can run another command than the agent's default; the
     agents list shows the default.
+14. A second hub with the same token takes over the HTTP and agent
+    listeners of a running hub: a request in progress on the first hub
+    completes, the first hub exits with status 0, the agent connects to the
+    second hub, and the session continues on the same URL.
+15. A takeover with another token is refused, and the running hub
+    continues.
+16. A stale control socket (no listener) is replaced. A hub that does not
+    answer (stopped with `SIGSTOP`) is killed, and the new hub takes its
+    HTTP port.
 
 ## Open questions
 
