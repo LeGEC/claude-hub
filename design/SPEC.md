@@ -19,8 +19,12 @@ A local orchestrator for Claude Code sessions:
   `claude -p --input-format stream-json --output-format stream-json --verbose`.
   - Input: one JSON object per line, for example
     `{"type":"user","message":{"role":"user","content":"..."}}`.
-  - Output: `system/init` (carries `session_id`), `assistant`, `user`
-    (tool results), `result` (end of a turn, cost), and other events.
+  - Output: `system/init` (carries `session_id` and `model`), `assistant`
+    (carries `message.model`; `parent_tool_use_id` is set for subagents),
+    `user` (tool results), `result` (end of a turn, cost),
+    `system/session_title_changed` (`title`, after `/rename`), and other
+    events. `/model` emits nothing (only a `<synthetic>` reply): the new
+    model shows in the next real reply.
   - With `--permission-prompt-tool stdio`, Claude sends permission prompts on
     stdout as
     `{"type":"control_request","request_id":R,"request":{"subtype":"can_use_tool","tool_name":T,"input":I,...}}`
@@ -85,7 +89,9 @@ data:
 Because inputs are in the log, the log is a complete transcript, and
 everything else is derived from it: the pending permission prompts (a
 `can_use_tool` request with no later `control_response` or
-`control_cancel_request`), and the state of the session.
+`control_cancel_request`), the state of the session, its name (the last
+`session_title_changed`) and its active model (the last main-thread,
+non-synthetic `assistant` model, else the `init` model).
 
 ### Wire protocol (agent ⇄ hub)
 
@@ -186,7 +192,7 @@ be a loopback name or address (protection against DNS rebinding).
 | Method, path | Body | Result |
 |---|---|---|
 | `GET /api/agents` | | `[{name, host, claude, sessions}]` |
-| `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, pending}]` |
+| `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, pending}]` |
 | `POST /api/sessions` | `{agent, cwd, model, permission_mode, resume, claude}` | `{id}` |
 | `POST /api/sessions/{id}/messages` | `{text}` | 204 |
 | `POST /api/sessions/{id}/permissions/{request_id}` | `{allow, message, updated_input}` | 204 |
