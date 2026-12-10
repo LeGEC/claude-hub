@@ -53,6 +53,7 @@ type Frame struct {
 	Arch           string          `json:"arch,omitempty"`    // hello
 	Session        string          `json:"session,omitempty"`
 	Seq            int             `json:"seq,omitempty"`
+	Time           int64           `json:"time,omitempty"` // event: when the agent logged it, Unix milliseconds (0: not known)
 	Src            string          `json:"src,omitempty"`
 	Cwd            string          `json:"cwd,omitempty"`
 	Model          string          `json:"model,omitempty"`

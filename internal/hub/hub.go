@@ -81,6 +81,7 @@ type Entry struct {
 	Seq  int             `json:"seq"`
 	Src  string          `json:"src"` // wire.SrcClaude, wire.SrcInput or wire.SrcAgent
 	Data json.RawMessage `json:"data"`
+	Time int64           `json:"time,omitempty"` // when the agent logged it, Unix milliseconds; absent from older agents
 }
 
 // session is the hub's copy of an agent's session. Everything but the log
@@ -299,7 +300,7 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 		case wire.Event:
 			h.mu.Lock()
 			if s := h.sessions[f.Session]; s != nil && f.Seq == len(s.log)+1 { // else: already known
-				s.apply(Entry{Seq: f.Seq, Src: f.Src, Data: f.Data})
+				s.apply(Entry{Seq: f.Seq, Src: f.Src, Data: f.Data, Time: f.Time})
 			}
 			h.mu.Unlock()
 		case wire.Need:

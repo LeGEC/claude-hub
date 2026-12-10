@@ -41,6 +41,7 @@ type savedSession struct {
 type savedEntry struct {
 	Src  string          `json:"src"`
 	Data json.RawMessage `json:"data"`
+	MS   int64           `json:"ms,omitempty"`
 }
 
 // checkBinary checks the binary of an upgrade: it must run "version".
@@ -93,7 +94,7 @@ func (a *Agent) reexec(ln net.Listener) error {
 		s := a.sessions[id]
 		ss := savedSession{ID: id, Start: s.meta, Exited: s.exited, Stdin: -1, Stdout: -1}
 		for _, e := range s.log {
-			ss.Log = append(ss.Log, savedEntry{e.src, e.data})
+			ss.Log = append(ss.Log, savedEntry{e.src, e.data, e.ms})
 		}
 		if !s.exited && s.proc != nil && err == nil {
 			ss.PID, ss.Partial = s.proc.Pid, s.partial
@@ -194,7 +195,7 @@ func Restore(cfg Config, file string) (*Agent, net.Listener, error) {
 	for _, ss := range st.Sessions {
 		s := &session{meta: ss.Start, exited: ss.Exited, partial: ss.Partial}
 		for _, e := range ss.Log {
-			s.log = append(s.log, entry{e.Src, e.Data})
+			s.log = append(s.log, entry{e.Src, e.Data, e.MS})
 		}
 		a.sessions[ss.ID] = s
 		a.order = append(a.order, ss.ID)

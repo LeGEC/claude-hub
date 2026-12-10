@@ -23,6 +23,7 @@ type logLine struct {
 	Time  int64           `json:"time,omitempty"`
 	Src   string          `json:"src,omitempty"`
 	Data  json.RawMessage `json:"data,omitempty"`
+	MS    int64           `json:"ms,omitempty"` // an entry: when it was logged, Unix milliseconds
 }
 
 func (a *Agent) logPath(id string) string {
@@ -45,11 +46,11 @@ func (a *Agent) openLog(id string, s *session) {
 }
 
 // writeLog appends an entry to the session's log file, if it has one.
-func writeLog(s *session, src string, data json.RawMessage) {
+func writeLog(s *session, e entry) {
 	if s.file == nil {
 		return
 	}
-	line, _ := json.Marshal(logLine{Src: src, Data: data})
+	line, _ := json.Marshal(logLine{Src: e.src, Data: e.data, MS: e.ms})
 	if _, err := s.file.Write(append(line, '\n')); err != nil {
 		log.Printf("log file %s: %v: the log continues in memory only", s.file.Name(), err)
 		_ = s.file.Close()
@@ -141,7 +142,7 @@ func readLog(path string) (*session, int64, error) {
 			s.meta, started = *l.Start, l.Time
 			continue
 		}
-		s.log = append(s.log, entry{l.Src, append(json.RawMessage{}, l.Data...)})
+		s.log = append(s.log, entry{l.Src, append(json.RawMessage{}, l.Data...), l.MS})
 		s.exited = l.Src == wire.SrcAgent
 	}
 	return s, started, sc.Err()

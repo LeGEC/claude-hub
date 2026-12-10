@@ -99,6 +99,7 @@ var baseArgs = []string{
 type entry struct {
 	src  string
 	data json.RawMessage
+	ms   int64 // when it was logged, Unix milliseconds; 0 in the logs of older builds
 }
 
 type session struct {
@@ -297,7 +298,7 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 		announce.Type = wire.Session
 		_ = conn.Send(announce)
 		for i, e := range s.log {
-			_ = conn.Send(wire.Frame{Type: wire.Event, Session: id, Seq: i + 1, Src: e.src, Data: e.data})
+			_ = conn.Send(wire.Frame{Type: wire.Event, Session: id, Seq: i + 1, Src: e.src, Data: e.data, Time: e.ms})
 		}
 	}
 	a.mu.Unlock()
@@ -406,10 +407,11 @@ func (a *Agent) Close() {
 
 // appendLocked adds a log entry and sends it to the hub, if connected. a.mu must be held.
 func (a *Agent) appendLocked(id string, s *session, src string, data json.RawMessage) {
-	s.log = append(s.log, entry{src, data})
-	writeLog(s, src, data)
+	e := entry{src, data, time.Now().UnixMilli()}
+	s.log = append(s.log, e)
+	writeLog(s, e)
 	if a.conn != nil {
-		_ = a.conn.Send(wire.Frame{Type: wire.Event, Session: id, Seq: len(s.log), Src: src, Data: data})
+		_ = a.conn.Send(wire.Frame{Type: wire.Event, Session: id, Seq: len(s.log), Src: src, Data: data, Time: e.ms})
 	}
 }
 
