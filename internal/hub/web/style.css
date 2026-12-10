@@ -23,6 +23,10 @@ li { padding: 6px 8px; border-radius: 6px; }
 #sessions li { cursor: pointer; }
 #sessions li:hover { background: var(--hover); }
 #sessions li.selected { background: var(--sel); }
+#sessions .name, .ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#session-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+#session-title .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#session-title .muted { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 3; }
 .muted { color: var(--muted); font-size: 12px; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--dot); }
 .dot.idle { background: #2563eb; }

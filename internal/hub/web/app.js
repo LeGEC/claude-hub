@@ -85,12 +85,20 @@ const STATE_LABEL = {
   exited: "ended",
 };
 
+// The session name (/rename), else where it runs.
+const place = (s) => `${s.agent}: ${s.cwd || "~"}`;
+const sessionName = (s) => s.title || place(s);
+const stateLabel = (s) => STATE_LABEL[s.state] || s.state;
+
 function renderSessions() {
   const ul = $("#sessions");
   ul.replaceChildren(...sessions.slice().reverse().map((s) => {
     const li = el("li", `state-${s.state}` + (s.id === current ? " selected" : ""));
-    li.append(el("span", `dot ${s.state}`), el("span", "", `${s.agent}: ${s.cwd || "~"}`));
-    li.append(el("div", "muted", `${s.id} · ${STATE_LABEL[s.state] || s.state}`));
+    const name = li.appendChild(el("div", "name"));
+    name.append(el("span", `dot ${s.state}`), sessionName(s));
+    if (s.title) li.append(el("div", "muted ellipsis", place(s)));
+    li.append(el("div", "muted ellipsis", [s.id, s.model, stateLabel(s)].filter(Boolean).join(" · ")));
+    li.title = [s.title, place(s), s.model && `model: ${s.model}`].filter(Boolean).join("\n");
     li.onclick = () => select(s.id);
     return li;
   }));
@@ -99,7 +107,17 @@ function renderSessions() {
 
 function updateHeader() {
   const s = sessions.find((x) => x.id === current);
-  $("#session-title").textContent = s ? `${s.agent}: ${s.cwd || "~"} (${STATE_LABEL[s.state] || s.state})` : "No session selected";
+  const title = $("#session-title");
+  if (s) {
+    const name = el("span", "name", sessionName(s));
+    name.title = sessionName(s);
+    const detail = [s.title && place(s), s.model, stateLabel(s)].filter(Boolean).join(" · ");
+    title.replaceChildren(name, el("span", "muted", detail));
+    document.title = `${sessionName(s)} · claude-hub`;
+  } else {
+    title.replaceChildren("No session selected");
+    document.title = "claude-hub";
+  }
   const live = s && s.state !== "exited" && s.state !== "disconnected";
   $("#stop").hidden = !live;
   $("#interrupt").hidden = !(s && (s.state === "working" || s.state === "permission" || s.state === "question"));

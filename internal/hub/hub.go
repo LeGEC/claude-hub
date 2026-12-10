@@ -58,6 +58,8 @@ type session struct {
 	log             []Entry
 	changed         chan struct{} // closed and replaced on each append
 	claudeSessionID string
+	title           string             // the session name (/rename), if any
+	model           string             // the model of the last main-thread reply, or of init
 	pending         map[string]request // can_use_tool request_id -> the request
 	working         bool               // a user message has no result yet
 	exited          bool
@@ -249,9 +251,15 @@ func (s *session) apply(e Entry) {
 	var ev struct {
 		Type      string `json:"type"`
 		Subtype   string `json:"subtype"`
-		SessionID string `json:"session_id"`
-		RequestID string `json:"request_id"`
-		Request   struct {
+		SessionID string          `json:"session_id"`
+		RequestID string          `json:"request_id"`
+		Title     string          `json:"title"`
+		Model     string          `json:"model"`
+		Parent    json.RawMessage `json:"parent_tool_use_id"`
+		Message   struct {
+			Model string `json:"model"`
+		} `json:"message"`
+		Request struct {
 			Subtype  string          `json:"subtype"`
 			ToolName string          `json:"tool_name"`
 			Input    json.RawMessage `json:"input"`
@@ -266,6 +274,17 @@ func (s *session) apply(e Entry) {
 		switch {
 		case ev.Type == "system" && ev.Subtype == "init":
 			s.claudeSessionID = ev.SessionID
+			s.model = ev.Model
+		case ev.Type == "system" && ev.Subtype == "session_title_changed":
+			s.title = ev.Title
+		case ev.Type == "assistant":
+			// /model emits no event: the model shows in the next reply. The
+			// replies of subagents and the synthetic ones (local commands,
+			// errors) do not count.
+			main := len(ev.Parent) == 0 || string(ev.Parent) == "null"
+			if main && ev.Message.Model != "" && ev.Message.Model != "<synthetic>" {
+				s.model = ev.Message.Model
+			}
 		case ev.Type == "control_request" && ev.Request.Subtype == "can_use_tool":
 			s.pending[ev.RequestID] = request{ev.Request.ToolName, ev.Request.Input}
 		case ev.Type == "control_cancel_request":
@@ -455,6 +474,8 @@ type SessionInfo struct {
 	Claude          string `json:"claude"`
 	State           string `json:"state"` // idle, working, permission, question, disconnected, exited
 	ClaudeSessionID string `json:"claude_session_id"`
+	Title           string `json:"title"` // the session name (/rename), if any
+	Model           string `json:"model"` // the active model, as Claude reports it
 	Pending         int    `json:"pending"`
 }
 
@@ -466,7 +487,7 @@ func (h *Hub) Sessions() []SessionInfo {
 	for _, id := range h.order {
 		s := h.sessions[id]
 		out = append(out, SessionInfo{ID: s.id, Agent: s.agent, Cwd: s.cwd, Claude: s.claude, State: h.state(s),
-			ClaudeSessionID: s.claudeSessionID, Pending: len(s.pending)})
+			ClaudeSessionID: s.claudeSessionID, Title: s.title, Model: s.model, Pending: len(s.pending)})
 	}
 	return out
 }

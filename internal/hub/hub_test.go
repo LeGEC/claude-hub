@@ -179,6 +179,26 @@ func TestLaunchedAgentEndExitsSessions(t *testing.T) {
 	waitState(t, h, id, "exited")
 }
 
+// The title comes from /rename; the model from init, then from the replies
+// of the main thread only.
+func TestTitleAndModel(t *testing.T) {
+	s := newSession("id", "a", "")
+	steps := []struct{ data, title, model string }{
+		{`{"type":"system","subtype":"init","session_id":"cs","model":"m1"}`, "", "m1"},
+		{`{"type":"system","subtype":"session_title_changed","title":"my name"}`, "my name", "m1"},
+		{`{"type":"assistant","message":{"model":"<synthetic>"},"parent_tool_use_id":null}`, "my name", "m1"},
+		{`{"type":"assistant","message":{"model":"sub"},"parent_tool_use_id":"toolu_1"}`, "my name", "m1"},
+		{`{"type":"assistant","message":{"model":"m2"},"parent_tool_use_id":null}`, "my name", "m2"},
+		{`{"type":"assistant","message":{"model":"m3"}}`, "my name", "m3"},
+	}
+	for i, st := range steps {
+		s.apply(Entry{Seq: i + 1, Src: wire.SrcClaude, Data: json.RawMessage(st.data)})
+		if s.title != st.title || s.model != st.model {
+			t.Errorf("after %s: title %q, model %q; want %q, %q", st.data, s.title, s.model, st.title, st.model)
+		}
+	}
+}
+
 func TestPendingPermissionLifecycle(t *testing.T) {
 	h := New(Config{Token: "tok"})
 	c, err := fakeAgent(t, h, "a", false)
