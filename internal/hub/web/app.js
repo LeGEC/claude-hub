@@ -8,6 +8,7 @@ let source = null;     // EventSource of the selected session
 let lastSeq = 0;       // EventSource reconnects replay the log: skip what we have
 let agentList = [];
 const permissionCards = new Map(); // request_id -> card element
+const controlRequests = new Map(); // request_id -> hub control request (set_model, ...) without an answer
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -97,8 +98,11 @@ function renderSessions() {
     const name = li.appendChild(el("div", "name"));
     name.append(el("span", `dot ${s.state}`), sessionName(s));
     if (s.title) li.append(el("div", "muted ellipsis", place(s)));
-    li.append(el("div", "muted ellipsis", [s.id, s.model, stateLabel(s)].filter(Boolean).join(" · ")));
-    li.title = [s.title, place(s), s.model && `model: ${s.model}`].filter(Boolean).join("\n");
+    li.append(el("div", "muted ellipsis", `${s.id} · ${stateLabel(s)}`));
+    const config = [s.model, s.permission_mode].filter(Boolean).join(" · ");
+    if (config) li.append(el("div", "muted ellipsis", config));
+    li.title = [s.title, place(s), s.model && `model: ${s.model}`, s.permission_mode && `permissions: ${s.permission_mode}`]
+      .filter(Boolean).join("\n");
     li.onclick = () => select(s.id);
     return li;
   }));
@@ -107,24 +111,59 @@ function renderSessions() {
 
 function updateHeader() {
   const s = sessions.find((x) => x.id === current);
+  const live = s && s.state !== "exited" && s.state !== "disconnected";
   const title = $("#session-title");
   if (s) {
     const name = el("span", "name", sessionName(s));
     name.title = sessionName(s);
-    const detail = [s.title && place(s), s.model, stateLabel(s)].filter(Boolean).join(" · ");
-    title.replaceChildren(name, el("span", "muted", detail));
+    // A live session shows its model and mode in the drop-downs.
+    const detail = [s.title && place(s), !live && s.model, !live && s.permission_mode, stateLabel(s)];
+    title.replaceChildren(name, el("span", "muted", detail.filter(Boolean).join(" · ")));
     document.title = `${sessionName(s)} · claude-hub`;
   } else {
     title.replaceChildren("No session selected");
     document.title = "claude-hub";
   }
-  const live = s && s.state !== "exited" && s.state !== "disconnected";
+  updateConfigSelects(live ? s : null);
   $("#stop").hidden = !live;
   $("#interrupt").hidden = !(s && (s.state === "working" || s.state === "permission" || s.state === "question"));
   $("#resume").hidden = !(s && s.state === "exited" && s.claude_session_id);
   for (const c of $("#composer").elements) c.disabled = !live;
   $("#transcript").classList.toggle("working", !!s && s.state === "working");
 }
+
+// The model and permission mode drop-downs of a live session. A drop-down
+// that has the focus is left alone: the user may be choosing.
+const MODEL_ALIASES = ["opus", "sonnet", "haiku"];
+const OTHER_MODEL = "__other__";
+
+function updateConfigSelects(s) {
+  const model = $("#model");
+  const mode = $("#permission-mode");
+  model.hidden = mode.hidden = !s;
+  if (!s) return;
+  if (document.activeElement !== model) {
+    const names = [...new Set([s.model, ...MODEL_ALIASES].filter(Boolean))];
+    model.replaceChildren(...names.map((n) => el("option", "", n)), el("option", "", "Other…"));
+    model.lastChild.value = OTHER_MODEL;
+    model.value = s.model || "";
+  }
+  if (document.activeElement !== mode) mode.value = s.permission_mode || "default";
+}
+
+$("#model").onchange = (ev) => {
+  let model = ev.target.value;
+  if (model === OTHER_MODEL) model = (prompt("Model (an alias or a full model name):", "") || "").trim();
+  ev.target.blur();
+  if (!model) return updateHeader();
+  api("POST", `/api/sessions/${encodeURIComponent(current)}/model`, { model }).catch((err) => { report(err); updateHeader(); });
+};
+
+$("#permission-mode").onchange = (ev) => {
+  const mode = ev.target.value;
+  ev.target.blur();
+  api("POST", `/api/sessions/${encodeURIComponent(current)}/permission-mode`, { mode }).catch((err) => { report(err); updateHeader(); });
+};
 
 // --- Transcript ---
 
@@ -133,6 +172,7 @@ function select(id) {
   current = id;
   lastSeq = 0;
   permissionCards.clear();
+  controlRequests.clear();
   location.hash = id;
   $("#transcript").replaceChildren();
   renderSessions();
@@ -206,7 +246,8 @@ function render(entry) {
       if (d.request && d.request.subtype === "can_use_tool") renderPermission(d.request_id, d.request);
       refreshSoon();
       break;
-    case "control_response": // claude's answer to a hub request (interrupt)
+    case "control_response": // claude's answer to a hub request
+      renderControlResponse(d.response);
       break;
     case "control_cancel_request":
       markAnswered(d.request_id, "Cancelled");
@@ -280,7 +321,24 @@ function renderInput(d) {
     markAnswered(d.response.request_id, text);
   } else if (d.type === "control_request" && d.request.subtype === "interrupt") {
     add(el("div", "msg info", "Interrupted by the user"));
+  } else if (d.type === "control_request") {
+    controlRequests.set(d.request_id, d.request);
   }
+  refreshSoon();
+}
+
+// Claude's answer to a model or permission mode change.
+function renderControlResponse(r) {
+  const req = controlRequests.get(r.request_id);
+  if (!req) return;
+  controlRequests.delete(r.request_id);
+  const what = req.subtype === "set_model" ? "model" : req.subtype === "set_permission_mode" ? "permission mode" : null;
+  if (!what) return;
+  const res = r.response || {};
+  const text = r.subtype === "success"
+    ? `The ${what} is now ${res.model || res.mode || req.model || req.mode}`
+    : `Could not change the ${what} to ${req.model || req.mode}: ${r.error || "error"}`;
+  add(el("div", "msg info" + (r.subtype === "success" ? "" : " error"), text));
   refreshSoon();
 }
 

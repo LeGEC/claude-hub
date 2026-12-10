@@ -14,7 +14,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"claude-hub/internal/wire"
@@ -58,8 +60,10 @@ type session struct {
 	log             []Entry
 	changed         chan struct{} // closed and replaced on each append
 	claudeSessionID string
-	title           string             // the session name (/rename), if any
-	model           string             // the model of the last main-thread reply, or of init
+	title           string // the session name (/rename), if any
+	model           string // the model of the last main-thread reply, or of init
+	permissionMode  string
+	controls        map[string]string  // hub control request_id -> its subtype, until Claude answers
 	pending         map[string]request // can_use_tool request_id -> the request
 	working         bool               // a user message has no result yet
 	exited          bool
@@ -76,7 +80,8 @@ type request struct {
 const askTool = "AskUserQuestion"
 
 func newSession(id, agent, cwd string) *session {
-	return &session{id: id, agent: agent, cwd: cwd, changed: make(chan struct{}), pending: map[string]request{}}
+	return &session{id: id, agent: agent, cwd: cwd, changed: make(chan struct{}),
+		controls: map[string]string{}, pending: map[string]request{}}
 }
 
 // New returns an empty hub.
@@ -249,12 +254,13 @@ func (h *Hub) agentGone(a *agentConn, launched bool) {
 // subscribers. h.mu must be held.
 func (s *session) apply(e Entry) {
 	var ev struct {
-		Type      string `json:"type"`
-		Subtype   string `json:"subtype"`
+		Type      string          `json:"type"`
+		Subtype   string          `json:"subtype"`
 		SessionID string          `json:"session_id"`
 		RequestID string          `json:"request_id"`
 		Title     string          `json:"title"`
 		Model     string          `json:"model"`
+		Mode      string          `json:"permissionMode"`
 		Parent    json.RawMessage `json:"parent_tool_use_id"`
 		Message   struct {
 			Model string `json:"model"`
@@ -265,7 +271,12 @@ func (s *session) apply(e Entry) {
 			Input    json.RawMessage `json:"input"`
 		} `json:"request"`
 		Response struct {
+			Subtype   string `json:"subtype"`
 			RequestID string `json:"request_id"`
+			Response  struct {
+				Model string `json:"model"`
+				Mode  string `json:"mode"`
+			} `json:"response"`
 		} `json:"response"`
 	}
 	_ = json.Unmarshal(e.Data, &ev)
@@ -274,9 +285,20 @@ func (s *session) apply(e Entry) {
 		switch {
 		case ev.Type == "system" && ev.Subtype == "init":
 			s.claudeSessionID = ev.SessionID
-			s.model = ev.Model
+			s.model, s.permissionMode = ev.Model, ev.Mode
+		case ev.Type == "system" && ev.Subtype == "status" && ev.Mode != "":
+			s.permissionMode = ev.Mode
 		case ev.Type == "system" && ev.Subtype == "session_title_changed":
 			s.title = ev.Title
+		case ev.Type == "control_response": // Claude's answer to a hub control request
+			r := ev.Response
+			if s.controls[r.RequestID] == "set_model" && r.Subtype == "success" && r.Response.Model != "" {
+				s.model = r.Response.Model
+			}
+			if s.controls[r.RequestID] == "set_permission_mode" && r.Subtype == "success" && r.Response.Mode != "" {
+				s.permissionMode = r.Response.Mode
+			}
+			delete(s.controls, r.RequestID)
 		case ev.Type == "assistant":
 			// /model emits no event: the model shows in the next reply. The
 			// replies of subagents and the synthetic ones (local commands,
@@ -296,12 +318,15 @@ func (s *session) apply(e Entry) {
 		switch ev.Type {
 		case "user":
 			s.working = true
+		case "control_request":
+			s.controls[ev.RequestID] = ev.Request.Subtype
 		case "control_response":
 			delete(s.pending, ev.Response.RequestID)
 		}
 	case wire.SrcAgent:
 		s.exited, s.working = true, false
 		s.pending = map[string]request{}
+		s.controls = map[string]string{}
 	}
 	s.log = append(s.log, e)
 	close(s.changed)
@@ -392,10 +417,36 @@ func (h *Hub) SendMessage(id, text string) error {
 	return h.sendInput(id, map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}})
 }
 
+// control sends a control request to the session's Claude.
+func (h *Hub) control(id string, request map[string]any) error {
+	return h.sendInput(id, map[string]any{"type": "control_request", "request_id": "hub-" + NewToken()[:8],
+		"request": request})
+}
+
 // Interrupt stops the current turn; the session stays alive.
 func (h *Hub) Interrupt(id string) error {
-	return h.sendInput(id, map[string]any{"type": "control_request", "request_id": "hub-" + NewToken()[:8],
-		"request": map[string]any{"subtype": "interrupt"}})
+	return h.control(id, map[string]any{"subtype": "interrupt"})
+}
+
+// PermissionModes are the modes that Claude accepts.
+var PermissionModes = []string{"default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"}
+
+// SetPermissionMode changes the permission mode of a running session. Claude
+// answers in the log (a control_response, then a system/status).
+func (h *Hub) SetPermissionMode(id, mode string) error {
+	if !slices.Contains(PermissionModes, mode) {
+		return fmt.Errorf("%w: permission mode %q: must be one of %s", errInvalid, mode, strings.Join(PermissionModes, ", "))
+	}
+	return h.control(id, map[string]any{"subtype": "set_permission_mode", "mode": mode})
+}
+
+// SetModel changes the model of a running session (an alias like "sonnet" or
+// a full model name). Claude answers in the log with the full name.
+func (h *Hub) SetModel(id, model string) error {
+	if strings.TrimSpace(model) == "" {
+		return fmt.Errorf("%w: empty model", errInvalid)
+	}
+	return h.control(id, map[string]any{"subtype": "set_model", "model": strings.TrimSpace(model)})
 }
 
 // AnswerPermission answers a pending can_use_tool request. With allow, the
@@ -476,6 +527,7 @@ type SessionInfo struct {
 	ClaudeSessionID string `json:"claude_session_id"`
 	Title           string `json:"title"` // the session name (/rename), if any
 	Model           string `json:"model"` // the active model, as Claude reports it
+	PermissionMode  string `json:"permission_mode"`
 	Pending         int    `json:"pending"`
 }
 
@@ -487,7 +539,8 @@ func (h *Hub) Sessions() []SessionInfo {
 	for _, id := range h.order {
 		s := h.sessions[id]
 		out = append(out, SessionInfo{ID: s.id, Agent: s.agent, Cwd: s.cwd, Claude: s.claude, State: h.state(s),
-			ClaudeSessionID: s.claudeSessionID, Title: s.title, Model: s.model, Pending: len(s.pending)})
+			ClaudeSessionID: s.claudeSessionID, Title: s.title, Model: s.model, PermissionMode: s.permissionMode,
+			Pending: len(s.pending)})
 	}
 	return out
 }

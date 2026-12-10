@@ -35,7 +35,8 @@ li { padding: 6px 8px; border-radius: 6px; }
 .dot.disconnected { background: var(--surface); border: 2px solid var(--faint); }
 @keyframes pulse { 50% { opacity: .3; } }
 .state-exited { opacity: .6; }
-.actions { display: flex; gap: 8px; }
+.actions { display: flex; gap: 8px; align-items: center; flex-shrink: 0; margin-left: 12px; }
+.actions select { font: inherit; padding: 3px 4px; border: 1px solid var(--btn-border); border-radius: 6px; color: var(--fg); background: var(--surface); }
 #new-session-open { width: 100%; margin-top: 16px; }
 #new-session-dialog { width: min(440px, 90vw); padding: 16px; border: 1px solid var(--border); border-radius: 8px; color: var(--fg); background: var(--surface); }
 #new-session-dialog::backdrop { background: rgb(0 0 0 / .35); }
@@ -54,6 +55,7 @@ header { padding: 10px 16px; border-bottom: 1px solid var(--border); background:
 .tool, .tool-result { background: var(--tool-bg); border: 1px dashed var(--tool-border); font-size: 13px; }
 .tool-result.error { border-color: var(--err); }
 .info { color: var(--dim); font-size: 12px; text-align: center; background: none; }
+.info.error { color: var(--err); }
 .permission { background: var(--perm-bg); border: 1px solid var(--perm-border); }
 .permission.answered { opacity: .6; }
 .permission .buttons { margin-top: 6px; display: flex; gap: 8px; }

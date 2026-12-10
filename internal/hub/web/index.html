@@ -47,7 +47,17 @@
 </aside>
 <main>
   <header id="session-header"><span id="session-title">No session selected</span>
-    <span class="actions"><button id="resume" hidden>Resume</button><button id="interrupt" hidden>Interrupt</button><button id="stop" hidden>Stop</button></span>
+    <span class="actions">
+      <select id="model" title="Model" hidden></select>
+      <select id="permission-mode" title="Permission mode" hidden>
+        <option>default</option>
+        <option>acceptEdits</option>
+        <option>plan</option>
+        <option>auto</option>
+        <option>dontAsk</option>
+        <option>bypassPermissions</option>
+      </select>
+      <button id="resume" hidden>Resume</button><button id="interrupt" hidden>Interrupt</button><button id="stop" hidden>Stop</button></span>
   </header>
   <div id="transcript"></div>
   <form id="composer">

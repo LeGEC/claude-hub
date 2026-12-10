@@ -199,6 +199,69 @@ func TestTitleAndModel(t *testing.T) {
 	}
 }
 
+// A model or mode change goes to Claude as a control request; the state
+// follows Claude's answer in the log, not the request.
+func TestSetModelAndPermissionMode(t *testing.T) {
+	h := New(Config{Token: "tok"})
+	c, err := fakeAgent(t, h, "a", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := h.StartSession(StartOptions{Agent: "a"})
+	_, _ = c.Recv() // start
+	event(c, id, 1, wire.SrcClaude, `{"type":"system","subtype":"init","session_id":"cs","model":"m1","permissionMode":"plan"}`)
+
+	request := func(set func() error, want string) string {
+		t.Helper()
+		if err := set(); err != nil {
+			t.Fatal(err)
+		}
+		f, _ := c.Recv()
+		var in struct {
+			Type      string          `json:"type"`
+			RequestID string          `json:"request_id"`
+			Request   json.RawMessage `json:"request"`
+		}
+		_ = json.Unmarshal(f.Data, &in)
+		if f.Type != wire.Input || in.Type != "control_request" || string(in.Request) != want {
+			t.Fatalf("frame %s, want a control_request %s", f.Data, want)
+		}
+		return in.RequestID
+	}
+	waitFor := func(what string, ok func(SessionInfo) bool) {
+		t.Helper()
+		for i := 0; i < 1000 && !ok(sessionInfo(h, id)); i++ {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if s := sessionInfo(h, id); !ok(s) {
+			t.Fatalf("%s: %+v", what, s)
+		}
+	}
+
+	waitFor("after init", func(s SessionInfo) bool { return s.Model == "m1" && s.PermissionMode == "plan" })
+
+	r := request(func() error { return h.SetModel(id, "sonnet") }, `{"model":"sonnet","subtype":"set_model"}`)
+	event(c, id, 2, wire.SrcInput, `{"type":"control_request","request_id":"`+r+`","request":{"subtype":"set_model","model":"sonnet"}}`)
+	event(c, id, 3, wire.SrcClaude, `{"type":"control_response","response":{"subtype":"success","request_id":"`+r+`","response":{"model":"m2"}}}`)
+	waitFor("model from the answer", func(s SessionInfo) bool { return s.Model == "m2" })
+
+	r = request(func() error { return h.SetPermissionMode(id, "auto") }, `{"mode":"auto","subtype":"set_permission_mode"}`)
+	event(c, id, 4, wire.SrcInput, `{"type":"control_request","request_id":"`+r+`","request":{"subtype":"set_permission_mode","mode":"auto"}}`)
+	event(c, id, 5, wire.SrcClaude, `{"type":"control_response","response":{"subtype":"error","request_id":"`+r+`","error":"no"}}`)
+	event(c, id, 6, wire.SrcClaude, `{"type":"system","subtype":"status","status":null}`)
+	event(c, id, 7, wire.SrcClaude, `{"type":"system","subtype":"status","permissionMode":"acceptEdits"}`)
+	waitFor("mode from a status", func(s SessionInfo) bool { return s.PermissionMode == "acceptEdits" })
+	h.mu.Lock()
+	if n := len(h.sessions[id].controls); n != 0 {
+		t.Errorf("%d control requests left, want 0", n)
+	}
+	h.mu.Unlock()
+
+	if err := h.SetPermissionMode(id, "bogus"); !errors.Is(err, errInvalid) {
+		t.Errorf("bad mode: %v", err)
+	}
+}
+
 func TestPendingPermissionLifecycle(t *testing.T) {
 	h := New(Config{Token: "tok"})
 	c, err := fakeAgent(t, h, "a", false)
@@ -297,6 +360,10 @@ func TestHTTPErrors(t *testing.T) {
 		{"POST", "/api/sessions/nope/permissions/r", `{"allow":true}`, 404},
 		{"POST", "/api/sessions/nope/stop", "", 404},
 		{"POST", "/api/sessions/nope/interrupt", "", 404},
+		{"POST", "/api/sessions/nope/permission-mode", `{"mode":"auto"}`, 404},
+		{"POST", "/api/sessions/nope/permission-mode", `{"mode":"bogus"}`, 400},
+		{"POST", "/api/sessions/nope/model", `{"model":"sonnet"}`, 404},
+		{"POST", "/api/sessions/nope/model", `{"model":" "}`, 400},
 		{"DELETE", "/api/sessions", "", 405},
 	} {
 		if got := do(c.method, c.path, c.body); got != c.want {

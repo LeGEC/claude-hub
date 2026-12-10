@@ -59,6 +59,24 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/interrupt", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.Interrupt(r.PathValue("id")))
 	})
+	mux.HandleFunc("POST /api/sessions/{id}/permission-mode", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		writeErr(w, h.SetPermissionMode(r.PathValue("id"), body.Mode))
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/model", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		writeErr(w, h.SetModel(r.PathValue("id"), body.Model))
+	})
 	mux.HandleFunc("POST /api/sessions/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.StopSession(r.PathValue("id")))
 	})
