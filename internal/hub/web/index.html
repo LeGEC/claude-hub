@@ -4,68 +4,110 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>claude-hub</title>
+<link rel="stylesheet" href="fontawesome/css/fontawesome.min.css">
+<link rel="stylesheet" href="fontawesome/css/solid.min.css">
+<link rel="stylesheet" href="fontawesome/css/regular.min.css">
 <link rel="stylesheet" href="style.css">
+<link rel="icon" id="favicon">
 <script src="markdown.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
+<div id="offline" role="status" hidden>The hub does not answer: retrying…</div>
+<div id="toasts" aria-live="polite"></div>
+<dialog id="ask-dialog">
+  <form method="dialog">
+    <h2 id="ask-title"></h2>
+    <div id="ask-text"></div>
+    <textarea id="ask-input" rows="3" hidden></textarea>
+    <div class="buttons"><button value="cancel" formnovalidate>Cancel</button><button id="ask-ok" value="ok">OK</button></div>
+  </form>
+</dialog>
 <aside>
-  <h1>claude-hub</h1>
+  <div id="side-head">
+    <h1>claude-hub</h1>
+    <button id="notify-enable" class="side-toggle" type="button" hidden><i class="fa-solid fa-bell-slash" aria-hidden="true"></i></button>
+    <button id="side-collapse" class="side-toggle" type="button" title="Collapse the side bar (Ctrl+B)" aria-label="Collapse the side bar"><i class="fa-solid fa-angles-left" aria-hidden="true"></i></button>
+    <button id="drawer-close" class="side-toggle" type="button" title="Close (Escape)" aria-label="Close the side bar"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+  </div>
   <button id="upgrade" type="button" hidden>Restart on new build</button>
-  <section>
-    <h2>Agents</h2>
-    <ul id="agents"></ul>
+  <button id="upgrade-agents" type="button" hidden></button>
+  <button id="revert" class="link" type="button" hidden>Revert to the previous build</button>
+  <section id="groups-section">
+    <h2>Agents and sessions</h2>
+    <div id="groups"></div>
   </section>
-  <button id="new-session-open" type="button">+ New session…</button>
+  <dialog id="agent-dialog">
+    <h2 id="agent-dialog-title"></h2>
+    <div id="agent-dialog-note" class="muted"></div>
+    <dl id="agent-details"></dl>
+    <div id="agent-upgrade"></div>
+    <h3>Sessions</h3>
+    <ul id="agent-sessions"></ul>
+    <div id="agent-danger">
+      <h3>Danger zone</h3>
+      <div id="agent-stop"></div>
+      <div id="agent-stop-note" class="muted"></div>
+    </div>
+    <div class="buttons"><button type="button" id="agent-close">Close</button></div>
+  </dialog>
+  <button id="history-open" class="link" type="button" title="The past conversations of Claude, on all the agents">View all past conversations…</button>
+  <dialog id="history-dialog">
+    <h2 id="history-title">Past conversations</h2>
+    <button id="history-scope" class="link" type="button" hidden></button>
+    <input id="history-filter" type="search" placeholder="Filter: name, first message, directory, agent" aria-label="Filter the conversations">
+    <div id="history-notes"></div>
+    <ul id="history-list"></ul>
+    <div class="buttons"><button type="button" id="history-close">Close</button></div>
+  </dialog>
   <dialog id="new-session-dialog">
     <form id="new-session">
       <h2>New session</h2>
-      <label>Agent <select name="agent" required></select></label>
-      <label>Directory <input name="cwd" placeholder="agent's working directory"></label>
+      <label id="new-session-agent">On agent <select name="agent" required></select></label>
+      <label>Directory <input name="cwd" list="recent-dirs" placeholder="agent's working directory" autocomplete="off"></label>
+      <datalist id="recent-dirs"></datalist>
       <label>Model <input name="model" list="models" placeholder="default"></label>
       <datalist id="models"><option value="opus"><option value="sonnet"><option value="haiku"></datalist>
       <label>Permissions
-        <select name="permission_mode">
-          <option value="">default</option>
-          <option>acceptEdits</option>
-          <option>plan</option>
-          <option>auto</option>
-          <option>dontAsk</option>
-          <option>bypassPermissions</option>
-        </select>
+        <select name="permission_mode"></select>
       </label>
-      <label>Resume <input name="resume" placeholder="claude session id (optional)"></label>
-      <label>Claude command <input name="claude" placeholder="the agent's --claude"></label>
+      <details id="new-session-advanced">
+        <summary>Advanced</summary>
+        <label>Claude command <input name="claude" placeholder="the agent's --claude"></label>
+      </details>
       <div class="buttons">
         <button type="button" id="new-session-cancel">Cancel</button>
         <button>Start</button>
       </div>
     </form>
   </dialog>
-  <section>
-    <h2>Sessions</h2>
-    <ul id="sessions"></ul>
-  </section>
+  <dialog id="switch-dialog">
+    <input id="switch-filter" type="search" placeholder="Go to a session: name, agent, directory" aria-label="Filter the sessions" autocomplete="off">
+    <ul id="switch-list"></ul>
+  </dialog>
+  <div id="shortcuts" class="muted"><kbd>Ctrl</kbd>+<kbd>K</kbd> go to a session · <kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> previous/next · <kbd>/</kbd> message box · <kbd>Ctrl</kbd>+<kbd>.</kbd> interrupt Claude · <kbd>Ctrl</kbd>+<kbd>B</kbd> side bar</div>
 </aside>
+<div id="side-grip" title="Drag to resize the side bar (double-click: the default width)"></div>
+<div id="scrim"></div>
 <main>
-  <header id="session-header"><span id="session-title">No session selected</span>
+  <header id="session-header"><button id="drawer-open" class="side-toggle" type="button" title="Sessions and agents (Ctrl+B)" aria-label="Open the side bar"><i class="fa-solid fa-bars" aria-hidden="true"></i><span id="drawer-count"></span></button><span id="session-title">No session selected</span>
     <span class="actions">
       <select id="model" title="Model" hidden></select>
-      <select id="permission-mode" title="Permission mode" hidden>
-        <option>default</option>
-        <option>acceptEdits</option>
-        <option>plan</option>
-        <option>auto</option>
-        <option>dontAsk</option>
-        <option>bypassPermissions</option>
-      </select>
-      <button id="resume" hidden>Resume</button><button id="interrupt" hidden>Interrupt</button><button id="stop" hidden>Stop</button></span>
+      <select id="permission-mode" title="Permission mode" hidden></select>
+      <button id="resume" hidden>Resume</button><button id="stop" title="End this session: stop the claude process (Resume can bring it back)" hidden>End session</button></span>
   </header>
-  <div id="transcript"></div>
+  <div id="transcript-pane">
+    <div id="transcript"></div>
+    <button id="scroll-bottom" type="button" title="Scroll to the bottom" aria-label="Scroll to the bottom" hidden><i class="fa-solid fa-arrow-down" aria-hidden="true"></i></button>
+  </div>
   <div id="requests"></div>
+  <div id="composer-splitter" title="Drag to resize the message box"></div>
   <form id="composer">
     <textarea name="text" rows="3" placeholder="Message Claude (Enter to send, Shift+Enter for a new line)" disabled></textarea>
-    <button disabled>Send</button>
+    <div class="composer-buttons">
+      <button id="interrupt" type="button" title="Interrupt Claude's current turn (Ctrl+.)" disabled><i class="fa-solid fa-stop" aria-hidden="true"></i>Stop</button>
+      <button id="send" disabled><i class="fa-solid fa-play" aria-hidden="true"></i>Send</button>
+    </div>
   </form>
 </main>
 </body>

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,5 +128,37 @@ func TestAnnouncedSessionResumes(t *testing.T) {
 	}
 	if f := recvStart(t, c); f.Resume != "cs" || f.Resumes != "s2" {
 		t.Errorf("start frame %+v", f)
+	}
+}
+
+// The Resume button of the GUI sends the resume call: it does not start a
+// session of its own.
+func TestGUIResumeCallsHub(t *testing.T) {
+	js, err := webFS.ReadFile("web/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(js), "/resume`") {
+		t.Error("app.js does not send the resume call")
+	}
+	if strings.Contains(string(js), "resume: s.claude_session_id") {
+		t.Error("app.js starts the resumed session itself")
+	}
+}
+
+// The GUI has the history of the past conversations, and the place where
+// it says that a Claude refused a resume.
+func TestGUIHistory(t *testing.T) {
+	index, _ := webFS.ReadFile("web/index.html")
+	for _, id := range []string{`id="history-open"`, `<dialog id="history-dialog"`, `id="history-list"`, `id="history-notes"`} {
+		if !strings.Contains(string(index), id) {
+			t.Errorf("index.html lacks %s", id)
+		}
+	}
+	js, _ := webFS.ReadFile("web/app.js")
+	for _, want := range []string{`"/api/conversations"`, "c.agent", "renderResumeError", "s.resume_error"} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("app.js lacks %s", want)
+		}
 	}
 }
