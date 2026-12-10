@@ -222,6 +222,27 @@ function toolSummary(name, input) {
   return arg ? `${name}: ${arg}` : name;
 }
 
+// A Bash call: the summary has the description and the start of the command;
+// the details have the full command. Other tools: the input as JSON.
+const PREVIEW_LINES = 3;
+const PREVIEW_CHARS = 360;
+
+function preview(text) {
+  let p = text.split("\n").slice(0, PREVIEW_LINES).join("\n");
+  if (p.length > PREVIEW_CHARS) p = p.slice(0, PREVIEW_CHARS);
+  return p.length < text.length ? p + "…" : p;
+}
+
+function renderToolUse(name, input) {
+  const i = input || {};
+  if (name !== "Bash" || typeof i.command !== "string") return details(toolSummary(name, input), JSON.stringify(input, null, 2));
+  const d = el("details", "bash");
+  const summary = d.appendChild(el("summary", "", i.description ? `Bash: ${i.description}` : "Bash"));
+  summary.append(el("div", "cmd-preview", preview(i.command)));
+  d.append(el("pre", "", i.command));
+  return d;
+}
+
 function resultText(content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) return content.map((c) => (c.type === "text" ? c.text : `[${c.type}]`)).join("\n");
@@ -248,7 +269,7 @@ function render(entry) {
     case "assistant":
       for (const c of d.message.content) {
         if (c.type === "text") renderAssistantText(c.text);
-        else if (c.type === "tool_use") add(el("div", "msg tool")).append(details(toolSummary(c.name, c.input), JSON.stringify(c.input, null, 2)));
+        else if (c.type === "tool_use") add(el("div", "msg tool")).append(renderToolUse(c.name, c.input));
         else if (c.type === "thinking" && c.thinking) add(el("div", "msg tool")).append(details("Thinking", c.thinking));
       }
       break;

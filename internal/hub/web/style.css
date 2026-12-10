@@ -74,6 +74,8 @@ header { padding: 10px 16px; border-bottom: 1px solid var(--border); background:
 .plan { white-space: pre-wrap; margin-top: 4px; padding: 6px 8px; background: var(--surface); border-radius: 6px; max-height: 400px; overflow: auto; }
 pre { margin: 4px 0 0; white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; max-height: 300px; overflow: auto; }
 summary { cursor: pointer; }
+.cmd-preview { margin: 2px 0 0 1em; white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; color: var(--dim); }
+details[open] > summary > .cmd-preview { display: none; }
 form#composer { display: flex; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); background: var(--surface); }
 form#composer textarea { flex: 1; font: inherit; padding: 6px; resize: vertical; }
 .working::after { content: "Claude is working…"; display: block; text-align: center; color: var(--faint); font-size: 12px; }
