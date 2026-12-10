@@ -7,7 +7,8 @@ let current = null;    // selected session id
 let source = null;     // EventSource of the selected session
 let lastSeq = 0;       // EventSource reconnects replay the log: skip what we have
 let agentList = [];
-const permissionCards = new Map(); // request_id -> card element
+const permissionCards = new Map(); // request_id -> card element, while it waits for an answer
+const requestMarks = new Map();    // request_id -> its place in the transcript
 const controlRequests = new Map(); // request_id -> hub control request (set_model, ...) without an answer
 
 function el(tag, cls, text) {
@@ -172,9 +173,11 @@ function select(id) {
   current = id;
   lastSeq = 0;
   permissionCards.clear();
+  requestMarks.clear();
   controlRequests.clear();
   location.hash = id;
   $("#transcript").replaceChildren();
+  $("#requests").replaceChildren();
   renderSessions();
   source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events`);
   source.onmessage = (ev) => {
@@ -366,7 +369,7 @@ function denyRequest(requestId, question) {
 function renderPermission(requestId, req) {
   const input = req.input || {};
   if (req.tool_name === "AskUserQuestion" && Array.isArray(input.questions)) return renderQuestion(requestId, req);
-  const card = add(el("div", "msg permission"));
+  const card = el("div", "msg permission");
   const plan = req.tool_name === "ExitPlanMode" && typeof input.plan === "string";
   card.append(el("strong", "", plan ? "Claude proposes a plan" : `Permission: ${req.display_name || req.tool_name}`));
   if (req.description) card.append(el("div", "", req.description));
@@ -378,14 +381,14 @@ function renderPermission(requestId, req) {
   allow.onclick = () => answerRequest(requestId, { allow: true });
   const deny = buttons.appendChild(el("button", "", plan ? "Reject" : "Deny"));
   deny.onclick = () => denyRequest(requestId, plan ? "What should Claude change? (optional)" : "Reason for Claude (optional):");
-  permissionCards.set(requestId, card);
+  addRequest(requestId, card, plan ? "Claude proposes a plan (see below)" : `Permission requested: ${req.display_name || req.tool_name} (see below)`);
 }
 
 // A question of Claude (the AskUserQuestion tool). The answer is the tool
 // input with one more field: answers, {question text: chosen label(s) or text}.
 function renderQuestion(requestId, req) {
   const questions = req.input.questions;
-  const card = add(el("form", "msg permission question"));
+  const card = el("form", "msg permission question");
   card.append(el("strong", "", "Claude asks"));
   questions.forEach((q, i) => {
     const options = Array.isArray(q.options) ? q.options : [];
@@ -428,7 +431,15 @@ function renderQuestion(requestId, req) {
     }
     answerRequest(requestId, { allow: true, updated_input: { ...req.input, answers } });
   };
+  addRequest(requestId, card, "Claude asks a question (see below)");
+}
+
+// A request waits for its answer below the transcript, above the composer.
+// A mark keeps its place in the transcript; the answered card goes there.
+function addRequest(requestId, card, label) {
+  requestMarks.set(requestId, add(el("div", "msg info", label)));
   permissionCards.set(requestId, card);
+  $("#requests").append(card);
 }
 
 function markAnswered(requestId, text) {
@@ -438,6 +449,9 @@ function markAnswered(requestId, text) {
   card.classList.add("answered");
   for (const c of card.querySelectorAll("input")) c.disabled = true;
   card.querySelector(".buttons").replaceChildren(el("em", "", text));
+  const mark = requestMarks.get(requestId);
+  requestMarks.delete(requestId);
+  if (mark) mark.replaceWith(card);
 }
 
 // --- Forms and buttons ---
