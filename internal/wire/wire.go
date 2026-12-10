@@ -1,0 +1,87 @@
+// Package wire defines the agent <-> hub protocol: newline-delimited JSON frames.
+package wire
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"sync"
+)
+
+// Frame types.
+const (
+	Hello   = "hello"
+	Welcome = "welcome"
+	Start   = "start"
+	Input   = "input"
+	Stop    = "stop"
+	Event   = "event"
+	Exit    = "exit"
+)
+
+// Frame is one protocol message. Fields are used depending on Type.
+type Frame struct {
+	Type           string          `json:"type"`
+	Agent          string          `json:"agent,omitempty"`
+	Token          string          `json:"token,omitempty"`
+	Host           string          `json:"host,omitempty"`
+	Session        string          `json:"session,omitempty"`
+	Cwd            string          `json:"cwd,omitempty"`
+	Model          string          `json:"model,omitempty"`
+	PermissionMode string          `json:"permission_mode,omitempty"`
+	Resume         string          `json:"resume,omitempty"`
+	Data           json.RawMessage `json:"data,omitempty"`
+	Code           int             `json:"code,omitempty"`
+	Error          string          `json:"error,omitempty"`
+}
+
+// MaxLine is the largest frame or stream-json line accepted (tool results can be big).
+const MaxLine = 64 << 20
+
+// Conn reads and writes frames. Send is safe for concurrent use.
+type Conn struct {
+	sc *bufio.Scanner
+	mu sync.Mutex
+	w  io.Writer
+	c  io.Closer
+}
+
+// NewConn wraps a byte stream. closer may be nil.
+func NewConn(r io.Reader, w io.Writer, closer io.Closer) *Conn {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64<<10), MaxLine)
+	return &Conn{sc: sc, w: w, c: closer}
+}
+
+// Send writes one frame.
+func (c *Conn) Send(f Frame) error {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err = c.w.Write(append(b, '\n'))
+	return err
+}
+
+// Recv reads one frame. It returns io.EOF at the end of the stream.
+func (c *Conn) Recv() (Frame, error) {
+	var f Frame
+	if !c.sc.Scan() {
+		if err := c.sc.Err(); err != nil {
+			return f, err
+		}
+		return f, io.EOF
+	}
+	err := json.Unmarshal(c.sc.Bytes(), &f)
+	return f, err
+}
+
+// Close closes the underlying stream, if any.
+func (c *Conn) Close() error {
+	if c.c == nil {
+		return nil
+	}
+	return c.c.Close()
+}

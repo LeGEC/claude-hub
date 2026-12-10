@@ -1,0 +1,158 @@
+package hub
+
+import (
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"strings"
+)
+
+//go:embed web
+var webFS embed.FS
+
+const cookieName = "claude_hub_token"
+
+// Handler returns the HTTP handler: the GUI and the /api/ endpoints.
+func (h *Hub) Handler() http.Handler {
+	mux := http.NewServeMux()
+	static, _ := fs.Sub(webFS, "web")
+	files := http.FileServer(http.FS(static))
+	mux.Handle("GET /", files)
+	mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Agents()) })
+	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Sessions()) })
+	mux.HandleFunc("POST /api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		var o StartOptions
+		if !readJSON(w, r, &o) {
+			return
+		}
+		id, err := h.StartSession(o)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, map[string]string{"id": id})
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		writeErr(w, h.SendMessage(r.PathValue("id"), body.Text))
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/permissions/{req}", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Allow   bool   `json:"allow"`
+			Message string `json:"message"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		writeErr(w, h.AnswerPermission(r.PathValue("id"), r.PathValue("req"), body.Allow, body.Message))
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, h.StopSession(r.PathValue("id")))
+	})
+	mux.HandleFunc("GET /api/sessions/{id}/events", h.serveEvents)
+	return h.guard(mux)
+}
+
+// guard checks the Host header and the token, and handles the /?token= login.
+func (h *Hub) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !loopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if t := r.URL.Query().Get("token"); r.URL.Path == "/" && t != "" {
+			if !h.tokenOK(t) {
+				http.Error(w, "bad token", http.StatusUnauthorized)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: t, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		t := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if c, err := r.Cookie(cookieName); err == nil && t == "" {
+			t = c.Value
+		}
+		if !h.tokenOK(t) {
+			http.Error(w, "unauthorized: open the URL printed by the hub", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func (h *Hub) serveEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	id := r.PathValue("id")
+	h.mu.Lock()
+	_, exists := h.sessions[id]
+	h.mu.Unlock()
+	if !exists {
+		writeErr(w, errNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	_ = h.follow(r.Context(), id, func(e Entry) error {
+		b, _ := json.Marshal(e)
+		if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", e.Seq, b); err != nil {
+			return err
+		}
+		flusher.Flush()
+		return nil
+	})
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if r.ContentLength == 0 {
+		return true
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v); err != nil {
+		http.Error(w, "bad JSON: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, errNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	default:
+		http.Error(w, err.Error(), http.StatusBadGateway)
+	}
+}

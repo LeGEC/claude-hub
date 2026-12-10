@@ -1,0 +1,547 @@
+// End-to-end tests: hub + agent + a fake claude that speaks stream-json.
+package e2e
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"claude-hub/internal/agent"
+	"claude-hub/internal/cli"
+	"claude-hub/internal/hub"
+	"claude-hub/internal/wire"
+)
+
+const roleEnv = "CLAUDE_HUB_TEST_ROLE"
+
+func TestMain(m *testing.M) {
+	switch os.Getenv(roleEnv) {
+	case "fakeclaude":
+		os.Exit(fakeClaude())
+	case "cli":
+		os.Exit(cli.Main(os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+// fakeClaude imitates `claude -p --input-format stream-json --output-format stream-json`.
+// "tool:CMD" asks for a Bash permission; "sleep" blocks; anything else is echoed.
+func fakeClaude() int {
+	if p := os.Getenv("FAKE_CLAUDE_ARGS"); p != "" {
+		_ = os.WriteFile(p, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
+	}
+	replay := false
+	for _, a := range os.Args[1:] {
+		replay = replay || a == "--replay-user-messages"
+	}
+	out := json.NewEncoder(os.Stdout)
+	cwd, _ := os.Getwd()
+	_ = out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-sess", "cwd": cwd})
+	in := bufio.NewScanner(os.Stdin)
+	say := func(text string) {
+		_ = out.Encode(map[string]any{"type": "assistant", "message": map[string]any{
+			"role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}}})
+		_ = out.Encode(map[string]any{"type": "result", "subtype": "success", "total_cost_usd": 0.01})
+	}
+	for in.Scan() {
+		var msg struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(in.Bytes(), &msg) != nil || msg.Type != "user" {
+			say("unexpected input: " + in.Text())
+			continue
+		}
+		if replay {
+			_, _ = os.Stdout.Write(append(append([]byte{}, in.Bytes()...), '\n'))
+		}
+		text := msg.Message.Content
+		switch {
+		case text == "sleep":
+			select {}
+		case strings.HasPrefix(text, "tool:"):
+			_ = out.Encode(map[string]any{"type": "control_request", "request_id": "req-1", "request": map[string]any{
+				"subtype": "can_use_tool", "tool_name": "Bash", "input": map[string]any{"command": text[5:]}}})
+			if !in.Scan() {
+				return 1
+			}
+			var resp struct {
+				Type     string `json:"type"`
+				Response struct {
+					Subtype   string `json:"subtype"`
+					RequestID string `json:"request_id"`
+					Response  struct {
+						Behavior     string `json:"behavior"`
+						Message      string `json:"message"`
+						UpdatedInput struct {
+							Command string `json:"command"`
+						} `json:"updatedInput"`
+					} `json:"response"`
+				} `json:"response"`
+			}
+			if json.Unmarshal(in.Bytes(), &resp) != nil || resp.Type != "control_response" ||
+				resp.Response.Subtype != "success" || resp.Response.RequestID != "req-1" {
+				say("bad control_response: " + in.Text())
+				continue
+			}
+			r := resp.Response.Response
+			if r.Behavior == "allow" {
+				say("allowed: " + r.UpdatedInput.Command)
+			} else {
+				say("denied: " + r.Message)
+			}
+		default:
+			say("echo: " + text)
+		}
+	}
+	return 0
+}
+
+// fakeClaudeCmd is the agent --claude command line that runs the fake claude.
+func fakeClaudeCmd(extraEnv ...string) []string {
+	return append(append([]string{"env", roleEnv + "=fakeclaude"}, extraEnv...), os.Args[0])
+}
+
+type env struct {
+	t     *testing.T
+	hub   *hub.Hub
+	srv   *httptest.Server
+	token string
+	sock  string
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	e := &env{t: t, token: "test-token"}
+	e.hub = hub.New(hub.Config{Token: e.token})
+	e.srv = httptest.NewServer(e.hub.Handler())
+	t.Cleanup(e.srv.Close)
+	e.sock = filepath.Join(t.TempDir(), "agents.sock")
+	ln, err := net.Listen("unix", e.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go e.hub.ServeAgents(ln)
+	return e
+}
+
+// runAgent runs an in-process agent connected to the hub unix socket.
+func (e *env) runAgent(name string, claude []string) {
+	e.t.Helper()
+	c, err := net.Dial("unix", e.sock)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	e.t.Cleanup(func() { cancel(); c.Close(); <-done })
+	go func() {
+		defer close(done)
+		_ = agent.Run(ctx, wire.NewConn(c, c, c), agent.Config{Name: name, Token: e.token, Claude: claude})
+	}()
+	e.waitAgent(name)
+}
+
+func (e *env) waitAgent(name string) {
+	e.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var agents []struct{ Name string }
+		e.call("GET", "/api/agents", nil, &agents)
+		for _, a := range agents {
+			if a.Name == name {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e.t.Fatalf("agent %q never registered", name)
+}
+
+func (e *env) request(method, path string, body any) *http.Response {
+	e.t.Helper()
+	var r *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = bytes.NewReader(b)
+	} else {
+		r = bytes.NewReader(nil)
+	}
+	req, _ := http.NewRequest(method, e.srv.URL+path, r)
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return resp
+}
+
+func (e *env) call(method, path string, body, out any) {
+	e.t.Helper()
+	resp := e.request(method, path, body)
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(resp.Body)
+		e.t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, b.String())
+	}
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+func (e *env) startSession(agentName string) string {
+	e.t.Helper()
+	var r struct{ ID string }
+	e.call("POST", "/api/sessions", map[string]any{"agent": agentName, "cwd": e.t.TempDir(), "model": "haiku"}, &r)
+	return r.ID
+}
+
+type entry struct {
+	Seq  int             `json:"seq"`
+	Src  string          `json:"src"`
+	Data json.RawMessage `json:"data"`
+}
+
+type stream struct {
+	t  *testing.T
+	ch chan entry
+}
+
+func (e *env) events(id string) *stream {
+	e.t.Helper()
+	resp := e.request("GET", "/api/sessions/"+id+"/events", nil)
+	if resp.StatusCode != 200 {
+		e.t.Fatalf("events: %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		e.t.Fatalf("events content type %q", ct)
+	}
+	s := &stream{t: e.t, ch: make(chan entry, 100)}
+	e.t.Cleanup(func() { resp.Body.Close() })
+	go func() {
+		defer close(s.ch)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			if d, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
+				var en entry
+				if json.Unmarshal([]byte(d), &en) == nil {
+					s.ch <- en
+				}
+			}
+		}
+	}()
+	return s
+}
+
+// waitFor reads entries until one contains all the substrings.
+func (s *stream) waitFor(subs ...string) entry {
+	s.t.Helper()
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case en, ok := <-s.ch:
+			if !ok {
+				s.t.Fatalf("stream closed while waiting for %q", subs)
+			}
+			all := true
+			for _, sub := range subs {
+				all = all && strings.Contains(string(en.Data), sub)
+			}
+			if all {
+				return en
+			}
+		case <-timeout:
+			s.t.Fatalf("timeout waiting for %q", subs)
+		}
+	}
+}
+
+func (e *env) send(id, text string) {
+	e.t.Helper()
+	e.call("POST", "/api/sessions/"+id+"/messages", map[string]any{"text": text}, nil)
+}
+
+// AC1: message and reply flow through hub, agent and claude; SSE shows both.
+func TestMessageRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	argsFile := filepath.Join(t.TempDir(), "args")
+	e.runAgent("host", fakeClaudeCmd("FAKE_CLAUDE_ARGS="+argsFile))
+	id := e.startSession("host")
+	s := e.events(id)
+	s.waitFor(`"subtype":"init"`)
+	e.send(id, "hello")
+	s.waitFor(`"type":"user"`, "hello")
+	s.waitFor(`"type":"assistant"`, "echo: hello")
+	s.waitFor(`"type":"result"`)
+
+	args, _ := os.ReadFile(argsFile)
+	for _, want := range []string{"-p", "--permission-prompt-tool\nstdio", "--replay-user-messages", "--model\nhaiku"} {
+		if !strings.Contains(string(args), want) {
+			t.Errorf("claude args %q lack %q", args, want)
+		}
+	}
+	var sessions []struct {
+		ID              string `json:"id"`
+		Status          string `json:"status"`
+		ClaudeSessionID string `json:"claude_session_id"`
+	}
+	e.call("GET", "/api/sessions", nil, &sessions)
+	if len(sessions) != 1 || sessions[0].ID != id || sessions[0].ClaudeSessionID != "fake-sess" || sessions[0].Status != "running" {
+		t.Errorf("sessions = %+v", sessions)
+	}
+
+	// A late subscriber gets the full log replayed.
+	s2 := e.events(id)
+	s2.waitFor("echo: hello")
+}
+
+// AC2: permission prompts reach the API; allow and deny reach claude.
+func TestPermissionAllowDeny(t *testing.T) {
+	e := newEnv(t)
+	e.runAgent("host", fakeClaudeCmd())
+	id := e.startSession("host")
+	s := e.events(id)
+
+	e.send(id, "tool:ls -l")
+	s.waitFor(`"can_use_tool"`, "req-1")
+	e.call("POST", "/api/sessions/"+id+"/permissions/req-1", map[string]any{"allow": true}, nil)
+	s.waitFor(`"permission_answer"`)
+	s.waitFor("allowed: ls -l")
+
+	e.send(id, "tool:rm -rf /")
+	s.waitFor(`"can_use_tool"`, "rm -rf")
+	e.call("POST", "/api/sessions/"+id+"/permissions/req-1", map[string]any{"allow": false, "message": "no way"}, nil)
+	s.waitFor("denied: no way")
+
+	// An unknown (or already answered) request is refused.
+	resp := e.request("POST", "/api/sessions/"+id+"/permissions/req-1", map[string]any{"allow": true})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("answer twice: status %d, want 404", resp.StatusCode)
+	}
+}
+
+// AC3: stop kills claude; the log ends with an exit entry.
+func TestStop(t *testing.T) {
+	e := newEnv(t)
+	e.runAgent("host", fakeClaudeCmd())
+	id := e.startSession("host")
+	s := e.events(id)
+	s.waitFor(`"subtype":"init"`)
+	e.send(id, "sleep")
+	s.waitFor(`"type":"user"`, "sleep")
+	e.call("POST", "/api/sessions/"+id+"/stop", nil, nil)
+	en := s.waitFor(`"type":"exit"`)
+	if en.Src != "hub" {
+		t.Errorf("exit entry src = %q", en.Src)
+	}
+	var sessions []struct{ Status string }
+	e.call("GET", "/api/sessions", nil, &sessions)
+	if len(sessions) != 1 || sessions[0].Status != "exited" {
+		t.Errorf("sessions = %+v", sessions)
+	}
+}
+
+// AC1: a claude command that cannot start gives an exit entry with the error.
+func TestClaudeMissing(t *testing.T) {
+	e := newEnv(t)
+	e.runAgent("host", []string{"/nonexistent/claude"})
+	id := e.startSession("host")
+	e.events(id).waitFor(`"type":"exit"`, "nonexistent")
+}
+
+// AC4: an agent process connects over TCP.
+func TestAgentOverTCP(t *testing.T) {
+	e := newEnv(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go e.hub.ServeAgents(ln)
+	e.startAgentProcess("vm", "tcp:"+ln.Addr().String())
+	id := e.startSession("vm")
+	s := e.events(id)
+	e.send(id, "over tcp")
+	s.waitFor("echo: over tcp")
+}
+
+// AC4: an agent process connects over the unix socket.
+func TestAgentProcessOverUnix(t *testing.T) {
+	e := newEnv(t)
+	e.startAgentProcess("box", "unix:"+e.sock)
+	id := e.startSession("box")
+	s := e.events(id)
+	e.send(id, "over unix")
+	s.waitFor("echo: over unix")
+}
+
+func (e *env) startAgentProcess(name, hubAddr string) {
+	e.t.Helper()
+	cmd := exec.Command(os.Args[0], "agent", "--hub", hubAddr, "--name", name, "--claude", strings.Join(fakeClaudeCmd(), " "))
+	cmd.Env = append(os.Environ(), roleEnv+"=cli", "CLAUDE_HUB_TOKEN="+e.token)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	e.waitAgent(name)
+}
+
+// AC4: the hub launches an agent and talks to it over stdio.
+func TestLaunchStdio(t *testing.T) {
+	e := newEnv(t)
+	cmd := []string{"env", roleEnv + "=cli", os.Args[0], "agent", "--hub", "stdio", "--claude", strings.Join(fakeClaudeCmd(), " ")}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = e.hub.Launch(ctx, "launched", cmd) }()
+	t.Cleanup(func() { cancel(); <-done })
+	e.waitAgent("launched")
+	id := e.startSession("launched")
+	s := e.events(id)
+	e.send(id, "over stdio")
+	s.waitFor("echo: over stdio")
+}
+
+// AC5: wrong agent token refused.
+func TestAgentBadToken(t *testing.T) {
+	e := newEnv(t)
+	c, err := net.Dial("unix", e.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	err = agent.Run(context.Background(), wire.NewConn(c, c, c), agent.Config{Name: "evil", Token: "wrong", Claude: fakeClaudeCmd()})
+	if err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Errorf("agent.Run error = %v, want refusal", err)
+	}
+	var agents []any
+	e.call("GET", "/api/agents", nil, &agents)
+	if len(agents) != 0 {
+		t.Errorf("agents = %v", agents)
+	}
+}
+
+// AC5: API auth and Host header checks; cookie login.
+func TestHTTPAuth(t *testing.T) {
+	e := newEnv(t)
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	get := func(path string, mod func(*http.Request)) *http.Response {
+		req, _ := http.NewRequest("GET", e.srv.URL+path, nil)
+		if mod != nil {
+			mod(req)
+		}
+		resp, err := noRedirect.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp
+	}
+	for _, c := range []struct {
+		name string
+		path string
+		mod  func(*http.Request)
+		want int
+	}{
+		{"no token", "/api/agents", nil, 401},
+		{"bad bearer", "/api/agents", func(r *http.Request) { r.Header.Set("Authorization", "Bearer nope") }, 401},
+		{"bearer", "/api/agents", func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+e.token) }, 200},
+		{"cookie", "/api/agents", func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "claude_hub_token", Value: e.token}) }, 200},
+		{"foreign host", "/api/agents", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+e.token)
+			r.Host = "evil.example.com"
+		}, 403},
+		{"gui without login", "/", nil, 401},
+		{"login bad token", "/?token=nope", nil, 401},
+	} {
+		if got := get(c.path, c.mod).StatusCode; got != c.want {
+			t.Errorf("%s: status %d, want %d", c.name, got, c.want)
+		}
+	}
+	resp := get("/?token="+e.token, nil)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("login: status %d", resp.StatusCode)
+	}
+	var ck *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "claude_hub_token" {
+			ck = c
+		}
+	}
+	if ck == nil || ck.Value != e.token || !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode {
+		t.Errorf("login cookie = %+v", ck)
+	}
+}
+
+// AC6: claude runs through a wrapper command (as a sandbox wrapper would).
+func TestClaudeWrapper(t *testing.T) {
+	e := newEnv(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "wrapped")
+	wrapper := filepath.Join(dir, "wrap.sh")
+	script := fmt.Sprintf("#!/bin/sh\ntouch %s\nexec \"$@\"\n", marker)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.runAgent("sandboxed", append([]string{wrapper}, fakeClaudeCmd()...))
+	id := e.startSession("sandboxed")
+	s := e.events(id)
+	e.send(id, "wrapped")
+	s.waitFor("echo: wrapped")
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("wrapper not used: %v", err)
+	}
+}
+
+// AC6 on a real bwrap: the hub launches the agent inside bwrap over stdio.
+// Skipped where bwrap cannot create a sandbox (for example inside another sandbox).
+func TestAgentInsideBwrap(t *testing.T) {
+	if err := exec.Command("bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true").Run(); err != nil {
+		t.Skipf("bwrap unusable here: %v", err)
+	}
+	e := newEnv(t)
+	tmp := t.TempDir()
+	cmd := []string{"bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", tmp, tmp,
+		"--unshare-net", "--unshare-pid", "--die-with-parent",
+		"env", roleEnv + "=cli", os.Args[0], "agent", "--hub", "stdio", "--claude", strings.Join(fakeClaudeCmd(), " ")}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = e.hub.Launch(ctx, "bwrap", cmd) }()
+	t.Cleanup(func() { cancel(); <-done })
+	e.waitAgent("bwrap")
+	var r struct{ ID string }
+	e.call("POST", "/api/sessions", map[string]any{"agent": "bwrap", "cwd": tmp}, &r)
+	s := e.events(r.ID)
+	e.send(r.ID, "in bwrap")
+	s.waitFor("echo: in bwrap")
+}
+
+// AC7: the GUI is served after login.
+func TestGUIServed(t *testing.T) {
+	e := newEnv(t)
+	for _, p := range []string{"/", "/app.js", "/style.css"} {
+		resp := e.request("GET", p, nil)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Errorf("GET %s: %d", p, resp.StatusCode)
+		}
+	}
+}
