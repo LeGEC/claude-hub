@@ -1,0 +1,98 @@
+# The claude-hub development environment that `vk dev` boots: one microVM
+# built from .virtkit/Dockerfile, with the checkout at /workdir.
+#
+#   vk dev shell                      # a shell in the VM (builds and boots it first)
+#   vk dev exec -- task test          # one command
+#
+# A Claude session in the VM, driven from a hub on the host:
+#
+#   task run                          # on the host: the hub
+#   vk dev list                       # the VM name, for the next command
+#   ./claude-hub vk --user dev --name dev VM
+#
+# Machine-specific values go in the gitignored .virtkit/local.toml (same
+# shape, layered over this file), e.g. [dev] mem = "4G".
+schema = 1
+
+[requires]
+min-version = "0.128.0"
+
+[dev]
+build = { context = ".virtkit", dockerfile = "Dockerfile", target = "dev", args = { DEVUSER_UID = "${VK_UID}", DEVUSER_GID = "${VK_GID}" } }
+workspace = "/workdir"
+user = "dev"
+freshness = "ask"
+cpus = "host"
+mem = "8G"
+
+[dev.exec-env]
+CGO_ENABLED = "0"
+
+# GOPATH is read-only: the module has no dependencies to download. The
+# build cache survives a refresh of the VM.
+[dev.mounts.go]
+source = "${state}/go"
+to = "/home/dev/go"
+read-only = true
+
+[dev.mounts.go-build]
+source = "${state}/go-build"
+to = "/home/dev/.cache/go-build"
+
+# Claude state, credentials included: read-write so that a refreshed
+# authentication persists. Skipped on a host that has none.
+[dev.mounts.claude]
+source = "~/.claude"
+to = "/home/dev/.claude"
+optional = true
+
+[dev.mounts.claude-json]
+source = "~/.claude.json"
+to = "/home/dev/.claude.json"
+optional = true
+
+# Git identity for commits made in the VM.
+[dev.mounts.gitconfig]
+source = "~/.gitconfig"
+to = "/home/dev/.gitconfig"
+read-only = true
+optional = true
+
+# Ports 8765..8770: a hub started in the VM (`task run` uses 8765), and more
+# hubs or agents on the next ports, reachable from the host.
+
+[dev.endpoints.port-8765]
+target = 8765
+host-port = 8765
+address = "auto"
+scheme = "http"
+
+[dev.endpoints.port-8766]
+target = 8766
+host-port = 8766
+address = "auto"
+scheme = "http"
+
+[dev.endpoints.port-8767]
+target = 8767
+host-port = 8767
+address = "auto"
+scheme = "http"
+
+[dev.endpoints.port-8768]
+target = 8768
+host-port = 8768
+address = "auto"
+scheme = "http"
+
+[dev.endpoints.port-8769]
+target = 8769
+host-port = 8769
+address = "auto"
+scheme = "http"
+
+[dev.endpoints.port-8770]
+target = 8770
+host-port = 8770
+address = "auto"
+scheme = "http"

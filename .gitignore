@@ -1,2 +1,4 @@
 /claude-hub
 /.task/
+/.virtkit/local.toml
+/.virtkit/local.env
