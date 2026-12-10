@@ -3,6 +3,7 @@ version: "3"
 vars:
   BIN: ./claude-hub
   SOCK: '{{env "XDG_RUNTIME_DIR" | default "/tmp"}}/claude-hub.sock'
+  LOG: '{{env "XDG_RUNTIME_DIR" | default "/tmp"}}/claude-hub.log'
 
 tasks:
   default:
@@ -32,3 +33,27 @@ tasks:
     deps: [build]
     cmds:
       - "{{.BIN}} hub --agents unix:{{.SOCK}} {{.CLI_ARGS}}"
+
+  start:
+    desc: "Build if needed, then start the hub in the background; it takes over from a running hub (extra hub options after --)"
+    deps: [build]
+    silent: true
+    cmds:
+      - |
+        # The hub prints "claude-hub: GUI at URL" when it serves, or "claude-hub: ERROR" and exits.
+        lines() { grep -c '^claude-hub: ' "{{.LOG}}" 2>/dev/null || true; }
+        before=$(lines)
+        $(command -v setsid) nohup {{.BIN}} hub --agents unix:{{.SOCK}} {{.CLI_ARGS}} >>"{{.LOG}}" 2>&1 </dev/null &
+        for i in $(seq 450); do
+          if [ "$(lines)" != "${before:-0}" ]; then
+            last=$(grep '^claude-hub: ' "{{.LOG}}" | tail -n 1)
+            case "$last" in
+              *"GUI at"*) echo "$last"; echo "log: {{.LOG}}"; exit 0 ;;
+              *) echo "$last" >&2; echo "log: {{.LOG}}" >&2; exit 1 ;;
+            esac
+          fi
+          sleep 0.1
+        done
+        echo "the hub did not start; end of {{.LOG}}:" >&2
+        tail -n 20 "{{.LOG}}" >&2
+        exit 1
