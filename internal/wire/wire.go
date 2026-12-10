@@ -55,7 +55,8 @@ type Frame struct {
 	Model          string          `json:"model,omitempty"`
 	PermissionMode string          `json:"permission_mode,omitempty"`
 	Resume         string          `json:"resume,omitempty"`
-	Claude         string          `json:"claude,omitempty"` // hello: the agent's default; start: the command for this session
+	Resumes        string          `json:"resumes,omitempty"` // start, session: the hub session that this one continues
+	Claude         string          `json:"claude,omitempty"`  // hello: the agent's default; start: the command for this session
 	Data           json.RawMessage `json:"data,omitempty"`
 	Bytes          []byte          `json:"bytes,omitempty"` // blob: the next part of the binary
 	Last           bool            `json:"last,omitempty"`  // blob: the final part

@@ -294,7 +294,7 @@ func TestStopAgentVersions(t *testing.T) {
 // The title comes from /rename; the model from init, then from the replies
 // of the main thread only.
 func TestTitleAndModel(t *testing.T) {
-	s := newSession("id", "a", "")
+	s := newSession("id", "a", wire.Frame{})
 	steps := []struct{ data, title, model string }{
 		{`{"type":"system","subtype":"init","session_id":"cs","model":"m1"}`, "", "m1"},
 		{`{"type":"system","subtype":"session_title_changed","title":"my name"}`, "my name", "m1"},
@@ -312,15 +312,21 @@ func TestTitleAndModel(t *testing.T) {
 }
 
 // A model or mode change goes to Claude as a control request; the state
-// follows Claude's answer in the log, not the request.
+// follows Claude's answer in the log, not the request. Before init, the
+// state is the start options.
 func TestSetModelAndPermissionMode(t *testing.T) {
 	h := New(Config{Token: "tok"})
 	c, err := fakeAgent(t, h, "a", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := h.StartSession(StartOptions{Agent: "a"})
+	id, _ := h.StartSession(StartOptions{Agent: "a", Model: "opus", PermissionMode: "acceptEdits"})
 	_, _ = c.Recv() // start
+	// Claude sends its init after the first user message: until then, the
+	// session has the model and the mode asked at start.
+	if s := sessionInfo(h, id); s.Model != "opus" || s.PermissionMode != "acceptEdits" {
+		t.Errorf("before init: model %q, mode %q; want opus, acceptEdits", s.Model, s.PermissionMode)
+	}
 	event(c, id, 1, wire.SrcClaude, `{"type":"system","subtype":"init","session_id":"cs","model":"m1","permissionMode":"plan"}`)
 
 	request := func(set func() error, want string) string {

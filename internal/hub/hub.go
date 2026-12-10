@@ -82,12 +82,15 @@ type Entry struct {
 type session struct {
 	id, agent, cwd  string
 	claude          string // the command that runs claude, if not the agent's default
+	resume          string // the Claude session id that it was started with, if any
+	resumes         string // the session that it continues (see ResumeSession), if any
+	resumeError     string // Claude's answer when it could not resume the conversation
 	log             []Entry
 	changed         chan struct{} // closed and replaced on each append
 	claudeSessionID string
-	title           string // the session name (/rename), if any
-	model           string // the model of the last main-thread reply, or of init
-	permissionMode  string
+	title           string             // the session name (/rename), if any
+	model           string             // the model of the last main-thread reply, or of init, or the one asked at start
+	permissionMode  string             // the mode of init or of the last change, or the one asked at start
 	controls        map[string]string  // hub control request_id -> its subtype, until Claude answers
 	pending         map[string]request // can_use_tool request_id -> the request
 	working         bool               // a user message has no result yet
@@ -104,9 +107,13 @@ type request struct {
 // can_use_tool request is the question; the answers go back in the input.
 const askTool = "AskUserQuestion"
 
-func newSession(id, agent, cwd string) *session {
-	return &session{id: id, agent: agent, cwd: cwd, changed: make(chan struct{}),
-		controls: map[string]string{}, pending: map[string]request{}}
+// newSession returns the session of a start frame. Claude sends its init
+// only after the first user message: until then, the model and the
+// permission mode are the ones asked at start (empty: Claude's defaults).
+func newSession(id, agent string, start wire.Frame) *session {
+	return &session{id: id, agent: agent, cwd: start.Cwd, claude: start.Claude,
+		resume: start.Resume, resumes: start.Resumes, model: start.Model, permissionMode: start.PermissionMode,
+		changed: make(chan struct{}), controls: map[string]string{}, pending: map[string]request{}}
 }
 
 // New returns an empty hub.
@@ -277,8 +284,7 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 		case wire.Session:
 			h.mu.Lock()
 			if s := h.sessions[f.Session]; s == nil {
-				h.sessions[f.Session] = newSession(f.Session, name, f.Cwd)
-				h.sessions[f.Session].claude = f.Claude
+				h.sessions[f.Session] = newSession(f.Session, name, f)
 				h.order = append(h.order, f.Session)
 			} else {
 				s.agent = name
@@ -323,6 +329,8 @@ func (s *session) apply(e Entry) {
 		Title     string          `json:"title"`
 		Model     string          `json:"model"`
 		Mode      string          `json:"permissionMode"`
+		IsError   bool            `json:"is_error"`
+		Errors    []string        `json:"errors"`
 		Parent    json.RawMessage `json:"parent_tool_use_id"`
 		Message   struct {
 			Model string `json:"model"`
@@ -375,6 +383,11 @@ func (s *session) apply(e Entry) {
 			delete(s.pending, ev.RequestID)
 		case ev.Type == "result":
 			s.working = false
+			// Claude refuses a --resume before init, with an error result:
+			// it does not know the conversation.
+			if ev.IsError && len(ev.Errors) > 0 && s.resume != "" && s.claudeSessionID == "" {
+				s.resumeError = strings.Join(ev.Errors, "; ")
+			}
 		}
 	case wire.SrcInput:
 		switch ev.Type {
@@ -423,6 +436,7 @@ type StartOptions struct {
 	PermissionMode string `json:"permission_mode"`
 	Resume         string `json:"resume"`
 	Claude         string `json:"claude"` // command that runs claude, split on spaces; empty: the agent's default
+	Resumes        string `json:"-"`      // the session that the new one continues: set by ResumeSession
 }
 
 var (
@@ -440,12 +454,12 @@ func (h *Hub) StartSession(o StartOptions) (string, error) {
 		h.mu.Unlock()
 		return "", fmt.Errorf("agent %q: %w", o.Agent, errNotFound)
 	}
-	h.sessions[id] = newSession(id, o.Agent, o.Cwd)
-	h.sessions[id].claude = o.Claude
+	start := wire.Frame{Type: wire.Start, Session: id, Cwd: o.Cwd, Model: o.Model,
+		PermissionMode: o.PermissionMode, Resume: o.Resume, Resumes: o.Resumes, Claude: o.Claude}
+	h.sessions[id] = newSession(id, o.Agent, start)
 	h.order = append(h.order, id)
 	h.mu.Unlock()
-	return id, a.conn.Send(wire.Frame{Type: wire.Start, Session: id, Cwd: o.Cwd, Model: o.Model,
-		PermissionMode: o.PermissionMode, Resume: o.Resume, Claude: o.Claude})
+	return id, a.conn.Send(start)
 }
 
 // liveAgent returns the connection to the agent of a session that can take input.
@@ -597,6 +611,11 @@ type SessionInfo struct {
 	Model           string `json:"model"` // the active model, as Claude reports it
 	PermissionMode  string `json:"permission_mode"`
 	Pending         int    `json:"pending"`
+	Resumes         string `json:"resumes"` // the session that this one continues, if any
+	Resume          string `json:"resume"`  // the Claude session id that it was started with, if any
+	// ResumeError is Claude's answer when it could not resume that
+	// conversation (it does not know it): the session then ended at once.
+	ResumeError string `json:"resume_error"`
 }
 
 // Sessions lists the sessions in creation order.
@@ -608,7 +627,7 @@ func (h *Hub) Sessions() []SessionInfo {
 		s := h.sessions[id]
 		out = append(out, SessionInfo{ID: s.id, Agent: s.agent, Cwd: s.cwd, Claude: s.claude, State: h.state(s),
 			ClaudeSessionID: s.claudeSessionID, Title: s.title, Model: s.model, PermissionMode: s.permissionMode,
-			Pending: len(s.pending)})
+			Pending: len(s.pending), Resumes: s.resumes, Resume: s.resume, ResumeError: s.resumeError})
 	}
 	return out
 }

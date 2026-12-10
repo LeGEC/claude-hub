@@ -105,6 +105,14 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.StopSession(r.PathValue("id")))
 	})
+	mux.HandleFunc("POST /api/sessions/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
+		id, err := h.ResumeSession(r.PathValue("id"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, map[string]string{"id": id})
+	})
 	mux.HandleFunc("GET /api/sessions/{id}/events", h.serveEvents)
 	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Version()) })
 	mux.HandleFunc("POST /api/upgrade", func(w http.ResponseWriter, r *http.Request) {
