@@ -288,10 +288,12 @@ The protocol is newline-delimited JSON on one connection:
 
 | Message | Direction | Meaning |
 |---|---|---|
-| `{"op":"takeover","token":T}` | new → running | Request. `T` must be the running hub's token. |
+| `{"op":"takeover","token":T,"version":2}` | new → running | Request. `T` must be the running hub's token. With `version` 2, the new hub will send `ready`. |
 | `{"error":E}` | running → new | Refused (bad token). The running hub continues. |
 | `{"op":"listeners","names":[...]}` + the descriptors | running → new | The listeners, in the order of `names`. |
 | `{"op":"done"}` | running → new | The running hub has drained; the new hub can serve. |
+| `{"op":"ready"}` | new → running | The new hub serves. |
+| `{"op":"release"}` | new → running | The new hub ends in order: the old hub must not take the listeners back. |
 
 A listener's name is its option as given on the command line: `http:ADDR`,
 `agents:unix:PATH`, `agents:tcp:ADDR`, and `control`.
@@ -306,7 +308,10 @@ The running hub, on a takeover with the right token:
    progress (at most 10 s), then closes its agent connections. For an agent
    that it launched (`--launch`, `--vk`, `POST /api/vk`), this ends the
    attach process; the daemon keeps the sessions.
-4. Sends `done`, leaves the hub file to the new hub, and exits with status 0.
+4. Sends `done`, and leaves the hub file to the new hub.
+5. Keeps the duplicates of the listeners and watches the new hub on the
+   same connection (see "Rollback"). When the watch ends well, it exits
+   with status 0.
 
 The new hub, at startup, connects to the control socket and sends a
 takeover request, then:
@@ -314,9 +319,44 @@ takeover request, then:
 | Outcome | Action |
 |---|---|
 | No socket file, or connection refused | No hub runs: remove the stale file and start normally. |
-| `listeners` | Wait for `done` (at most 30 s), then use each inherited listener whose name matches one of its own options; close the others; listen on the rest itself. |
+| `listeners` | Wait for `done` (at most 30 s), then use each inherited listener whose name matches one of its own options; close the others; listen on the rest itself. When it serves, send `ready`, and keep the connection open. |
 | `error` | Exit with the error. |
 | No answer within 2 s | The hub is stale: forced takeover. Send `SIGTERM` to its process (the peer of the control connection, `SO_PEERCRED`; only if it has our user id and is not us), then `SIGKILL` 2 s later if it still runs. Remove the socket files and listen; a TCP listen is retried for 5 s while the port is released. |
+
+**Rollback.** A new build can fail where the preflight does not look: at
+startup after the takeover, or in its first minute. The old hub is still
+there, with the sessions' logs in memory, so it takes the service back:
+
+| The old hub sees | It does |
+|---|---|
+| `ready` within 15 s of `done` | Starts the probation: it watches the connection for `--probation D` (default 1 minute; `0`: none). |
+| The end of the probation, or `release` | Closes its duplicates and exits with status 0. |
+| No `ready` in 15 s, or the connection closed without `release` (before `ready` or during the probation) | Takes the listeners back. |
+
+To take the listeners back, the old hub:
+
+1. Ends the new hub if it still runs (`SIGTERM`, then `SIGKILL` after 2 s;
+   the process is the peer of the control connection): two hubs must not
+   accept on the same sockets.
+2. Takes the startup lock, makes its listeners again from the duplicates,
+   and serves as before: the agents connect again, the launched agents are
+   started again from the launched-agents file, and the hub file is
+   written again.
+
+During the whole watch the listening sockets stay open in the old hub, so
+a connection attempt waits in the backlog and does not fail, also while no
+hub accepts.
+
+The new hub sends `release` when it ends in order: on a signal, or when it
+hands over to a third hub. Only a crash, or a kill, leaves the connection
+closed without it.
+
+A new hub that sends no `version` (an older build) cannot send `ready`: the
+old hub exits after `done`, with no watch.
+
+Not detected: a new hub that hangs but keeps its process and the
+connection. A hub that starts while the old hub takes the service back
+waits for the startup lock, then takes over from it in the normal way.
 
 **Startup lock.** Two hubs that start at the same time must not both find
 no hub, then remove each other's socket files. A hub holds an exclusive
@@ -556,6 +596,15 @@ the stream-json protocol.
 23. A file that fails the preflight is not started: the call returns its
     output, and the hub continues.
 
+24. A new hub that takes the listeners and ends before `ready`, or that
+    stays silent, is replaced by the old hub: the old hub ends it, serves
+    again on the same URL, and a session continues.
+25. A new hub that ends during the probation without `release` is replaced
+    in the same way. After `release`, or at the end of the probation, the
+    old hub exits with status 0 and does not serve again.
+26. For a takeover request with no `version`, the old hub exits after
+    `done`.
+
 ## Open questions
 
 - A message from a view back to the session (for example a form result).
@@ -572,5 +621,7 @@ the stream-json protocol.
 - The `claude` field of a session lets a holder of the hub token run any
   command as the agent's user. An agent option to accept only a list of
   commands would close it.
+- Rollback when the new hub hangs: the old hub could probe the HTTP port
+  during the probation.
 - The TCP listener sends the token in clear text: use it only on a
   host-only network (for example the bridge of a microVM).

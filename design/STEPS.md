@@ -203,3 +203,13 @@
     `--upgrade-from`, hidden with the same build. The click is not tested
     in a browser.
 - Status: done.
+
+## 12. Rollback of a failed handoff
+
+- Goal: acceptance criteria 24–26: a new build that fails after the
+  takeover does not end the service.
+- Path: the old hub keeps the duplicates of its listeners and watches the
+  new hub on the control connection: `ready` within 15 s, then a probation;
+  on a failure it ends the new hub and serves again from the duplicates.
+  `release` tells an orderly end from a crash.
+- Status: planned.
