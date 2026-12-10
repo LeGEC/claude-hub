@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -178,6 +179,46 @@ func TestLaunchedAgentEndKeepsSessions(t *testing.T) {
 	waitState(t, h, id, "idle")
 	c.Close()
 	waitState(t, h, id, "disconnected")
+}
+
+// The first frame that an agent gets is welcome, also when an API call
+// uses the agent as soon as it is listed.
+func TestWelcomeIsFirstFrame(t *testing.T) {
+	for range 50 {
+		h := New(Config{Token: "tok"})
+		ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			if b, err := ln.Accept(); err == nil {
+				_ = h.serveAgent(wire.NewConn(b, b, b), "", false, nil)
+			}
+		}()
+		go func() { // an API client that watches the list of agents
+			for deadline := time.Now().Add(5 * time.Second); len(h.Agents()) == 0; {
+				if time.Now().After(deadline) {
+					return
+				}
+				runtime.Gosched()
+			}
+			_, _ = h.StartSession(StartOptions{Agent: "a"})
+		}()
+		c, err := net.Dial("unix", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := wire.NewConn(c, c, c)
+		_ = conn.Send(wire.Frame{Type: wire.Hello, Agent: "a", Token: "tok"})
+		if f, err := conn.Recv(); err != nil || f.Type != wire.Welcome {
+			t.Fatalf("first frame: %+v, %v", f, err)
+		}
+		if f, err := conn.Recv(); err != nil || f.Type != wire.Start {
+			t.Fatalf("second frame: %+v, %v", f, err)
+		}
+		c.Close()
+		ln.Close()
+	}
 }
 
 // AC21: an agent of protocol version 1 does not know shutdown.

@@ -23,6 +23,28 @@ func (h *Hub) Handler() http.Handler {
 	files := http.FileServer(http.FS(static))
 	mux.Handle("GET /", files)
 	mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Agents()) })
+	mux.HandleFunc("POST /api/agents/{name}/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		hash, err := h.UpgradeAgent(r.PathValue("name"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, map[string]string{"build": hash})
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/move", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Agent string `json:"agent"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		id, err := h.MoveSession(r.PathValue("id"), body.Agent)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, map[string]string{"id": id})
+	})
 	mux.HandleFunc("DELETE /api/agents/{name}", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.StopAgent(r.PathValue("name")))
 	})

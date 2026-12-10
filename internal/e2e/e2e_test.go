@@ -44,6 +44,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("TMPDIR", tmp)
+	os.Setenv("XDG_CACHE_HOME", tmp) // the default state directory of the agents
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
 	os.Exit(code)
@@ -559,14 +560,24 @@ func TestAgentProcessOverUnix(t *testing.T) {
 
 func (e *env) startAgentProcess(name, hubAddr string) {
 	e.t.Helper()
-	cmd := exec.Command(os.Args[0], "agent", "--hub", hubAddr, "--name", name, "--claude", strings.Join(fakeClaudeCmd(), " "))
-	cmd.Env = append(os.Environ(), roleEnv+"=cli", "CLAUDE_HUB_TOKEN="+e.token)
+	dir, _ := stateDir(e.t, name)
+	e.startAgentBinary(os.Args[0], dir, name, hubAddr)
+}
+
+// startAgentBinary runs the binary (a copy of the test binary) as an agent
+// with the state directory dir, and returns the process.
+func (e *env) startAgentBinary(bin, dir, name, hubAddr string, extraEnv ...string) *exec.Cmd {
+	e.t.Helper()
+	cmd := exec.Command(bin, "agent", "--hub", hubAddr, "--name", name, "--state-dir", dir,
+		"--claude", strings.Join(fakeClaudeCmd(), " "))
+	cmd.Env = append(append(os.Environ(), roleEnv+"=cli", "CLAUDE_HUB_TOKEN="+e.token), extraEnv...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		e.t.Fatal(err)
 	}
 	e.t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	e.waitAgent(name)
+	return cmd
 }
 
 // AC4: the hub launches an agent and talks to it over stdio.

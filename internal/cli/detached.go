@@ -35,11 +35,7 @@ func newDetached(dir, name string) (*detached, error) {
 		return nil, fmt.Errorf("bad agent name %q for --hub stdio: it names the daemon's files", name)
 	}
 	if dir == "" {
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			return nil, fmt.Errorf("no state directory (%v): use --state-dir", err)
-		}
-		dir = filepath.Join(cache, "claude-hub")
+		return nil, errors.New("no state directory (no user cache directory): use --state-dir")
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err

@@ -23,11 +23,11 @@ type VKOptions struct {
 	OrphanTimeout string `json:"orphan_timeout,omitempty"`
 }
 
-// vkInstall runs in the guest with the binary on stdin and its hash as $1.
+// vkInstallScript runs in the guest with the binary on stdin and its hash as $1.
 // It prints the path of the installed binary. A binary that is already
 // there is kept, and stdin is not read. The rename makes a concurrent
 // install safe.
-const vkInstall = `d="${HOME:-/tmp}/.cache/claude-hub"; p="$d/claude-hub-$1"
+const vkInstallScript = `d="${HOME:-/tmp}/.cache/claude-hub"; p="$d/claude-hub-$1"
 if [ ! -x "$p" ]; then
 	mkdir -p "$d" && cat >"$p.$$" && chmod 755 "$p.$$" && mv "$p.$$" "$p" || exit 1
 fi
@@ -73,34 +73,13 @@ func (h *Hub) AddVK(o VKOptions) (string, error) {
 		return "", fmt.Errorf("%w: %w: %s", errInvalid, errNameInUse, o.Name)
 	}
 
-	// 1. Install the binary.
-	hash, err := build.Hash()
+	path, err := h.vkInstall(o)
 	if err != nil {
 		return "", err
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	self, err := os.Open(exe)
-	if err != nil {
-		return "", err
-	}
-	defer self.Close()
-	ictx, cancelInstall := context.WithTimeout(h.cfg.Context, vkTimeout)
-	defer cancelInstall()
-	argv := vkExec(o, "sh", "-c", vkInstall, "sh", hash)
-	install := exec.CommandContext(ictx, argv[0], argv[1:]...)
-	var stderr bytes.Buffer
-	install.Stdin, install.Stderr = self, &stderr
-	out, err := install.Output()
-	path := strings.TrimSpace(string(out))
-	if err != nil || path == "" {
-		return "", fmt.Errorf("copy of claude-hub into VM %q failed: %v: %s", o.VM, err, strings.TrimSpace(stderr.String()))
 	}
 
 	// 2. Run the agent.
-	argv = []string{path, "agent", "--hub", "stdio", "--name", o.Name}
+	argv := []string{path, "agent", "--hub", "stdio", "--name", o.Name}
 	if o.Claude != "" {
 		argv = append(argv, "--claude", o.Claude)
 	}
@@ -126,4 +105,35 @@ func (h *Hub) AddVK(o VKOptions) (string, error) {
 		cancel()
 		return "", fmt.Errorf("the agent in VM %q did not connect", o.VM)
 	}
+}
+
+// vkInstall copies this binary into the VM, unless it is there, and
+// returns its path in the guest.
+func (h *Hub) vkInstall(o VKOptions) (string, error) {
+	hash, err := build.Hash()
+	if err != nil {
+		return "", err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	self, err := os.Open(exe)
+	if err != nil {
+		return "", err
+	}
+	defer self.Close()
+	ictx, cancelInstall := context.WithTimeout(h.cfg.Context, vkTimeout)
+	defer cancelInstall()
+	argv := vkExec(o, "sh", "-c", vkInstallScript, "sh", hash)
+	install := exec.CommandContext(ictx, argv[0], argv[1:]...)
+	var stderr bytes.Buffer
+	install.Stdin, install.Stderr = self, &stderr
+	out, err := install.Output()
+	path := strings.TrimSpace(string(out))
+	if err != nil || path == "" {
+		return "", fmt.Errorf("copy of claude-hub into VM %q failed: %v: %s", o.VM, err, strings.TrimSpace(stderr.String()))
+	}
+
+	return path, nil
 }

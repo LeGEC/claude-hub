@@ -20,12 +20,14 @@ const (
 	Event   = "event" // agent -> hub: one log entry
 	// Version 2.
 	Shutdown = "shutdown" // hub -> agent: kill the Claude processes and exit
+	// Version 3. Error is then also agent -> hub: the upgrade was not done.
+	Upgrade = "upgrade" // hub -> agent: execute the binary at Path in place
 )
 
 // Version is the protocol version of this build: see "Versions" in
 // design/SPEC.md. The protocol changes only by addition, and a receiver
 // ignores what it does not know. An agent that sends no version has 1.
-const Version = 2
+const Version = 3
 
 // Sources of a log entry (Frame.Src).
 const (
@@ -50,6 +52,7 @@ type Frame struct {
 	PermissionMode string          `json:"permission_mode,omitempty"`
 	Resume         string          `json:"resume,omitempty"`
 	Claude         string          `json:"claude,omitempty"` // hello: the agent's default; start: the command for this session
+	Path           string          `json:"path,omitempty"`   // upgrade: the new binary; empty: the agent's own path
 	Data           json.RawMessage `json:"data,omitempty"`
 	Error          string          `json:"error,omitempty"`
 }

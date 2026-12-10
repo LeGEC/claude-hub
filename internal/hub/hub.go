@@ -64,6 +64,7 @@ type agentConn struct {
 	build      string // hash of the agent's binary, if it sent one
 	launched   bool   // the hub started it
 	conn       *wire.Conn
+	errs       chan string // the agent's answers to an upgrade that it refused
 }
 
 // Entry is one item of a session log. The agent numbers the entries.
@@ -196,12 +197,14 @@ func (h *Hub) launch(ctx context.Context, name string, cmd []string, ready func(
 	return err
 }
 
-// Close closes the agent connections.
+// Close closes the agent connections, and forgets them at once: a request
+// that comes next does not find a closed connection.
 func (h *Hub) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, a := range h.agents {
+	for name, a := range h.agents {
 		_ = a.conn.Close()
+		delete(h.agents, name)
 	}
 }
 
@@ -228,14 +231,24 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 		name = hello.Host
 	}
 	a := &agentConn{name: name, host: hello.Host, claude: hello.Claude, conn: conn,
-		version: max(hello.Version, 1), build: hello.Build, launched: launched}
-	h.mu.Lock()
-	if old := h.agents[name]; old != nil {
-		if launched {
-			h.mu.Unlock()
+		version: max(hello.Version, 1), build: hello.Build, launched: launched, errs: make(chan string, 1)}
+	if launched {
+		h.mu.Lock()
+		_, used := h.agents[name]
+		h.mu.Unlock()
+		if used {
 			_ = conn.Send(wire.Frame{Type: wire.Error, Error: "agent name already in use: " + name})
 			return fmt.Errorf("%w: %s", errNameInUse, name)
 		}
+	}
+	// welcome goes first: once the agent is registered, an API call can
+	// send it a frame, and the agent takes its first frame for the answer
+	// to hello.
+	if err := conn.Send(wire.Frame{Type: wire.Welcome}); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if old := h.agents[name]; old != nil {
 		// The same agent connects again before its dead connection was
 		// noticed. A refusal would make it exit and kill its sessions.
 		_ = old.conn.Close()
@@ -245,9 +258,6 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 	log.Printf("agent %q connected (host %q)", name, hello.Host)
 	defer h.agentGone(a)
 
-	if err := conn.Send(wire.Frame{Type: wire.Welcome}); err != nil {
-		return err
-	}
 	if ready != nil {
 		ready()
 	}
@@ -276,6 +286,11 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 				s.apply(Entry{Seq: f.Seq, Src: f.Src, Data: f.Data})
 			}
 			h.mu.Unlock()
+		case wire.Error:
+			select {
+			case a.errs <- f.Error:
+			default:
+			}
 		}
 	}
 }

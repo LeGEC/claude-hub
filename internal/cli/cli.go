@@ -37,7 +37,7 @@ const usage = `usage:
                    [--orphan-timeout D] [--state-dir DIR]
   claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] VM
   claude-hub vk    [--hub URL] [--name NAME] --stop VM
-  claude-hub upgrade [--hub URL]
+  claude-hub upgrade [--hub URL] [--agent NAME]
   claude-hub version
 
 The token comes from CLAUDE_HUB_TOKEN. The hub takes the one of the hub file
@@ -51,7 +51,10 @@ the hub: the next hub attaches to it again. "vk --stop" ends it, and so
 does --orphan-timeout (default 30m with stdio) with no hub.
 "upgrade" asks the running hub to start the binary of its --upgrade-from
 (default: its own path, for a build in place) with its own options; the new
-hub takes over. "hub --check" only checks the options.
+hub takes over. "hub --check" only checks the options. "upgrade --agent"
+asks an agent to execute the new binary at its own path, with its sessions.
+An agent keeps its session logs in --state-dir (default: claude-hub in the
+user cache directory), and shows them again, exited, after a restart.
 `
 
 // Main runs the command line and returns the exit code.
@@ -488,7 +491,7 @@ func runAgent(ctx context.Context, args []string) error {
 	claude := fs.String("claude", "claude", "command that runs claude, split on spaces (may be a sandbox wrapper)")
 	pluginDir := fs.String("plugin-dir", "", "where to write the plugin that claude loads (default: a temporary directory)")
 	orphan := fs.Duration("orphan-timeout", 0, "exit after this long with no hub connection; 0: never (default: 30m with --hub stdio, else never)")
-	stateDir := fs.String("state-dir", "", "with --hub stdio: directory of the daemon's socket and log (default: claude-hub in the user cache directory)")
+	stateDir := fs.String("state-dir", "", "directory of the session logs and, with --hub stdio, of the daemon's socket (default: claude-hub in the user cache directory)")
 	daemon := fs.Bool("daemon", false, "internal: be the daemon of --hub stdio")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -498,32 +501,60 @@ func runAgent(ctx context.Context, args []string) error {
 	if cfg.Name == "" {
 		cfg.Name, _ = os.Hostname()
 	}
+	dir := *stateDir
+	if dir == "" {
+		if cache, err := os.UserCacheDir(); err == nil {
+			dir = filepath.Join(cache, "claude-hub")
+		}
+	}
+	if dir != "" && !strings.ContainsAny(cfg.Name, "/\x00") {
+		cfg.LogDir = filepath.Join(dir, "logs", cfg.Name)
+	}
+	// After an upgrade in place, this process continues the sessions of
+	// the previous image. Claude must not get the variable.
+	stateFile := os.Getenv(agent.StateEnv)
+	_ = os.Unsetenv(agent.StateEnv)
+	newAgent := func() (*agent.Agent, net.Listener, error) {
+		if stateFile != "" {
+			return agent.Restore(cfg, stateFile)
+		}
+		return agent.New(cfg), nil, nil
+	}
 	if *hubAddr == "stdio" {
 		orphanSet := false
 		fs.Visit(func(f *flag.Flag) { orphanSet = orphanSet || f.Name == "orphan-timeout" })
 		if !orphanSet {
 			cfg.OrphanTimeout = defaultOrphanTimeout
 		}
-		d, err := newDetached(*stateDir, cfg.Name)
+		d, err := newDetached(dir, cfg.Name)
 		if err != nil {
 			return err
 		}
 		if !*daemon {
 			return d.attach(ctx, args)
 		}
-		ln, err := d.listen()
+		a, ln, err := newAgent()
 		if err != nil {
 			return err
 		}
+		if ln == nil { // else: the socket of the previous image
+			if ln, err = d.listen(); err != nil {
+				return err
+			}
+		}
 		defer ln.Close()
 		log.Printf("agent daemon %q (pid %d): listening on %s", cfg.Name, os.Getpid(), ln.Addr())
-		return agent.New(cfg).Listen(ctx, ln)
+		return a.Listen(ctx, ln)
 	}
 	network, addr, err := splitAddr(*hubAddr)
 	if err != nil {
 		return err
 	}
-	return agent.New(cfg).Run(ctx, func() (*wire.Conn, error) {
+	a, _, err := newAgent()
+	if err != nil {
+		return err
+	}
+	return a.Run(ctx, func() (*wire.Conn, error) {
 		c, err := net.Dial(network, addr)
 		if err != nil {
 			return nil, err
@@ -663,6 +694,7 @@ const upgradeWait = 60 * time.Second
 func runUpgrade(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	hubURL := fs.String("hub", "", "hub URL, with the token in CLAUDE_HUB_TOKEN (default: the hub in $XDG_RUNTIME_DIR/claude-hub.json)")
+	agentName := fs.String("agent", "", "upgrade this agent in place, not the hub")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -672,6 +704,18 @@ func runUpgrade(ctx context.Context, args []string) error {
 	info, err := findHub(*hubURL)
 	if err != nil {
 		return err
+	}
+	if *agentName != "" {
+		answer, err := info.call(ctx, "POST", "/api/agents/"+url.PathEscape(*agentName)+"/upgrade", nil)
+		if err != nil {
+			return err
+		}
+		var got struct {
+			Build string `json:"build"`
+		}
+		_ = json.Unmarshal(answer, &got)
+		fmt.Printf("agent %q runs build %s\n", *agentName, got.Build)
+		return nil
 	}
 	answer, err := info.call(ctx, "POST", "/api/upgrade", nil)
 	if err != nil {

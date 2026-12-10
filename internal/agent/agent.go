@@ -3,7 +3,7 @@
 package agent
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
@@ -36,6 +36,9 @@ type Config struct {
 	// OrphanTimeout ends the agent, and its sessions, when it has had no
 	// hub connection for this long. Zero: never.
 	OrphanTimeout time.Duration
+	// LogDir is where the agent keeps a file per session log, and finds
+	// the logs of a previous agent process. Empty: memory only.
+	LogDir string
 }
 
 // pluginFS is the Claude Code plugin that each session loads.
@@ -76,8 +79,12 @@ func (a *Agent) writePlugin() (string, error) {
 // ErrRefused means that the hub refused the agent (bad token, name in use).
 var ErrRefused = errors.New("hub refused the connection")
 
-// errShutdown ends Serve when the hub tells the agent to exit.
-var errShutdown = errors.New("shutdown asked by the hub")
+// errShutdown ends Serve when the hub tells the agent to exit, and
+// errUpgrade when it tells the agent to become another binary.
+var (
+	errShutdown = errors.New("shutdown asked by the hub")
+	errUpgrade  = errors.New("upgrade asked by the hub")
+)
 
 // baseArgs puts claude in headless stream-json mode with permission prompts on stdio.
 var baseArgs = []string{
@@ -91,11 +98,14 @@ type entry struct {
 }
 
 type session struct {
-	meta   wire.Frame // the start frame
-	log    []entry    // seq = index + 1
-	cmd    *exec.Cmd  // nil if claude did not start
-	stdin  io.Writer
-	exited bool
+	meta    wire.Frame  // the start frame
+	log     []entry     // seq = index + 1
+	proc    *os.Process // claude; nil if it did not start
+	stdin   *os.File    // claude's stdin and stdout: pipes, which pass to
+	stdout  *os.File    // the next process image at an upgrade in place
+	partial []byte      // an incomplete line of stdout, read before an upgrade
+	exited  bool
+	file    *os.File // the log file, or nil
 }
 
 // Agent holds the sessions. They survive across hub connections.
@@ -112,6 +122,8 @@ type Agent struct {
 	tmpPlugin string      // temporary plugin directory, if one was made
 	expire    func()      // ends Run or Listen; nil before they start
 	orphan    *time.Timer // runs expire; nil while a hub is connected
+	upgradeTo string      // the binary of the upgrade that Serve returned for
+	parking   bool        // the readers of claude's output stop for an upgrade
 }
 
 // New returns an agent with no session.
@@ -119,7 +131,9 @@ func New(cfg Config) *Agent {
 	if len(cfg.Claude) == 0 {
 		cfg.Claude = []string{"claude"}
 	}
-	return &Agent{cfg: cfg, sessions: map[string]*session{}}
+	a := &Agent{cfg: cfg, sessions: map[string]*session{}}
+	a.loadLogs()
+	return a
 }
 
 // Run connects with dial and serves the hub. When the connection fails or
@@ -136,6 +150,9 @@ func (a *Agent) Run(ctx context.Context, dial func() (*wire.Conn, error)) error 
 		}
 		if errors.Is(err, errShutdown) {
 			return nil
+		}
+		if errors.Is(err, errUpgrade) {
+			err = a.reexec(nil) // returns only if it fails
 		}
 		if errors.Is(err, ErrRefused) || ctx.Err() != nil {
 			if ctx.Err() != nil {
@@ -206,6 +223,9 @@ func (a *Agent) Listen(ctx context.Context, ln net.Listener) error {
 		case err := <-served:
 			if errors.Is(err, errShutdown) {
 				return nil
+			}
+			if errors.Is(err, errUpgrade) {
+				err = a.reexec(ln) // returns only if it fails
 			}
 			if err != nil && ctx.Err() == nil {
 				log.Printf("hub connection: %v", err)
@@ -298,10 +318,20 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 			a.input(f.Session, f.Data)
 		case wire.Stop:
 			a.mu.Lock()
-			if s := a.sessions[f.Session]; s != nil && s.cmd != nil {
-				_ = s.cmd.Process.Kill()
+			if s := a.sessions[f.Session]; s != nil && s.proc != nil {
+				_ = s.proc.Kill()
 			}
 			a.mu.Unlock()
+		case wire.Upgrade:
+			path, err := upgradeTarget(f.Path)
+			if err != nil {
+				_ = conn.Send(wire.Frame{Type: wire.Error, Error: err.Error()})
+				continue
+			}
+			a.mu.Lock()
+			a.upgradeTo = path
+			a.mu.Unlock()
+			return errUpgrade
 		case wire.Shutdown:
 			a.Close() // while connected: the hub gets the exit entries
 			return errShutdown
@@ -313,8 +343,8 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 func (a *Agent) Close() {
 	a.mu.Lock()
 	for _, s := range a.sessions {
-		if s.cmd != nil {
-			_ = s.cmd.Process.Kill()
+		if s.proc != nil {
+			_ = s.proc.Kill()
 		}
 	}
 	tmp := a.tmpPlugin
@@ -329,6 +359,7 @@ func (a *Agent) Close() {
 // appendLocked adds a log entry and sends it to the hub, if connected. a.mu must be held.
 func (a *Agent) appendLocked(id string, s *session, src string, data json.RawMessage) {
 	s.log = append(s.log, entry{src, data})
+	writeLog(s, src, data)
 	if a.conn != nil {
 		_ = a.conn.Send(wire.Frame{Type: wire.Event, Session: id, Seq: len(s.log), Src: src, Data: data})
 	}
@@ -338,6 +369,10 @@ func (a *Agent) exitLocked(id string, s *session, code int, errMsg string) {
 	data, _ := json.Marshal(map[string]any{"type": "exit", "code": code, "error": errMsg})
 	s.exited = true
 	a.appendLocked(id, s, wire.SrcAgent, data)
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
 }
 
 func (a *Agent) start(f wire.Frame) {
@@ -349,6 +384,7 @@ func (a *Agent) start(f wire.Frame) {
 	s := &session{meta: f}
 	a.sessions[f.Session] = s
 	a.order = append(a.order, f.Session)
+	a.openLog(f.Session, s)
 
 	claude := a.cfg.Claude
 	if c := strings.Fields(f.Claude); len(c) > 0 {
@@ -373,28 +409,37 @@ func (a *Agent) start(f wire.Frame) {
 	cmd := exec.Command(claude[0], args...)
 	cmd.Dir = f.Cwd
 	cmd.Stderr = os.Stderr
-	stdin, err := cmd.StdinPipe()
-	var stdout io.Reader
-	if err == nil {
-		stdout, err = cmd.StdoutPipe()
-	}
-	if err == nil {
-		err = cmd.Start()
-	}
+	// Pipes of our own, not the ones of exec.Cmd: their descriptors pass to
+	// the next process image at an upgrade in place.
+	inR, inW, err := os.Pipe()
 	if err != nil {
 		a.exitLocked(f.Session, s, -1, err.Error())
 		return
 	}
-	s.cmd, s.stdin = cmd, stdin
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_, _ = inR.Close(), inW.Close()
+		a.exitLocked(f.Session, s, -1, err.Error())
+		return
+	}
+	cmd.Stdin, cmd.Stdout = inR, outW
+	err = cmd.Start()
+	_, _ = inR.Close(), outW.Close()
+	if err != nil {
+		_, _ = inW.Close(), outR.Close()
+		a.exitLocked(f.Session, s, -1, err.Error())
+		return
+	}
+	s.proc, s.stdin, s.stdout = cmd.Process, inW, outR
 	a.wg.Add(1)
-	go a.relay(f.Session, s, stdout)
+	go a.relay(f.Session, s)
 }
 
 // input logs one stream-json line, then writes it to claude's stdin.
 func (a *Agent) input(id string, data json.RawMessage) {
 	a.mu.Lock()
 	s := a.sessions[id]
-	if s == nil || s.exited || s.cmd == nil {
+	if s == nil || s.exited || s.proc == nil {
 		a.mu.Unlock()
 		return
 	}
@@ -404,32 +449,77 @@ func (a *Agent) input(id string, data json.RawMessage) {
 	_, _ = stdin.Write(append(append([]byte{}, data...), '\n'))
 }
 
-// relay logs claude's stdout lines, then the exit.
-func (a *Agent) relay(id string, s *session, stdout io.Reader) {
+// line logs one line of claude's stdout.
+func (a *Agent) line(id string, s *session, line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	line = append([]byte{}, line...)
+	if !json.Valid(line) {
+		line, _ = json.Marshal(map[string]string{"type": "agent_text", "text": string(line)})
+	}
+	a.mu.Lock()
+	a.appendLocked(id, s, wire.SrcClaude, line)
+	a.mu.Unlock()
+}
+
+// relay logs claude's stdout lines, then the exit. For an upgrade in place
+// (a.parking), it stops at its next read instead, and leaves the bytes of
+// an incomplete line in s.partial.
+func (a *Agent) relay(id string, s *session) {
 	defer a.wg.Done()
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 64<<10), wire.MaxLine)
-	for sc.Scan() {
-		line := append([]byte{}, sc.Bytes()...)
-		if len(line) == 0 {
-			continue
+	a.mu.Lock()
+	buf := s.partial
+	s.partial = nil
+	a.mu.Unlock()
+	chunk := make([]byte, 64<<10)
+	scanned := 0 // buf[:scanned] holds no newline
+	tooLong := false
+	for !tooLong {
+		n, err := s.stdout.Read(chunk)
+		buf = append(buf, chunk[:n]...)
+		head := 0
+		for {
+			i := bytes.IndexByte(buf[scanned:], '\n')
+			if i < 0 {
+				break
+			}
+			a.line(id, s, buf[head:scanned+i])
+			head, scanned = scanned+i+1, scanned+i+1
 		}
-		if !json.Valid(line) {
-			line, _ = json.Marshal(map[string]string{"type": "agent_text", "text": string(line)})
+		buf = append(buf[:0], buf[head:]...)
+		scanned = len(buf)
+		tooLong = len(buf) > wire.MaxLine // the stream is unusable
+		if err != nil {
+			a.mu.Lock()
+			parked := a.parking && errors.Is(err, os.ErrDeadlineExceeded)
+			if parked {
+				s.partial = buf
+			}
+			a.mu.Unlock()
+			if parked {
+				return
+			}
+			break
 		}
-		a.mu.Lock()
-		a.appendLocked(id, s, wire.SrcClaude, line)
-		a.mu.Unlock()
 	}
-	if sc.Err() != nil { // a line over the limit: the stream is unusable
-		_ = s.cmd.Process.Kill()
+	if tooLong {
+		_ = s.proc.Kill()
+	} else {
+		a.line(id, s, buf) // a last line with no newline
 	}
-	err := s.cmd.Wait()
-	msg := ""
-	if err != nil {
+	st, err := s.proc.Wait()
+	code, msg := -1, ""
+	if st != nil {
+		code = st.ExitCode()
+		if !st.Success() {
+			msg = st.String()
+		}
+	} else if err != nil {
 		msg = err.Error()
 	}
 	a.mu.Lock()
-	a.exitLocked(id, s, s.cmd.ProcessState.ExitCode(), msg)
+	a.exitLocked(id, s, code, msg)
+	_, _ = s.stdin.Close(), s.stdout.Close()
 	a.mu.Unlock()
 }
