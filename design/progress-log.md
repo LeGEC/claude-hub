@@ -1,0 +1,11 @@
+# claude-hub — progress log
+
+## 2026-12-10
+
+- User choices: separate repo (placed at /workdir/claude-hub, the only
+  host-visible tree from the dev VM; excluded in the wab repo's info/exclude),
+  Go, headless stream-json mode.
+- Probed claude 2.1.322 (haiku): without `--permission-prompt-tool stdio`, a
+  tool call that needs approval is denied (`system/permission_denied`). With
+  it, a `control_request` `can_use_tool` arrives and an `allow`
+  `control_response` with `updatedInput` lets the tool run.
