@@ -23,6 +23,16 @@ export CLAUDE_HUB_TOKEN=$(openssl rand -hex 16)
 The agents need the same `CLAUDE_HUB_TOKEN`, except the ones that the hub
 starts with `--launch`.
 
+`task start` builds, starts the hub in the background (log in
+`$XDG_RUNTIME_DIR/claude-hub.log`) and prints the URL. A hub that starts
+takes over from the running one, so the same command restarts the hub on a
+new build, with no failed connection.
+
+The agents that the hub starts (`--launch`, `--vk`) keep their sessions
+when the hub stops: each one is a daemon, and the next hub attaches to it
+again. `claude-hub vk --stop VM` ends one; it also ends by itself after
+`--orphan-timeout` (30 minutes) with no hub.
+
 | Claude runs | Command |
 |---|---|
 | On the host | `claude-hub agent --hub unix:$XDG_RUNTIME_DIR/claude-hub.sock --name host` |

@@ -45,3 +45,17 @@
   one process exclude each other, which lets unit tests play two processes.
 - A test that runs `runHub` must set `XDG_RUNTIME_DIR` to a temporary
   directory, else it talks to the developer's running hub.
+- A Claude session started from the hub GUI can run on an agent that is
+  `./claude-hub` of this repository, in bwrap, with other sessions. Do not
+  kill `claude-hub` by name, and try the Taskfile with another binary:
+  `XDG_RUNTIME_DIR=$(mktemp -d) task start BIN=/tmp/x/claude-hub`.
+- The real `$XDG_RUNTIME_DIR` and `~/.cache` are read-only in that sandbox.
+- A unix socket path is limited to about 100 bytes, and `t.TempDir()` paths
+  are long. For a socket, use `os.MkdirTemp("", "d")`.
+- `os.UserCacheDir` reads `XDG_CACHE_HOME` before `HOME`: a test that fakes
+  a home directory must clear it.
+- A `flag.Duration` cannot tell "not given" from `0`: use `fs.Visit`.
+- `grep -c PATTERN FILE` prints `0` and exits 1 with no match, and prints
+  nothing for a missing file.
+- A second request to an agent that just exited can still find it
+  connected: the hub removes it when the read fails, not when it sends.

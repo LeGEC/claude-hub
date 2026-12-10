@@ -152,9 +152,31 @@
 
 - Goal: acceptance criteria 18–21: the sessions of a launched agent survive
   a handoff, a restart and a crash of the hub.
-- Path: `agent --hub stdio` attaches to a daemon on a unix socket in the
-  agent's state directory, and starts it if needed; the hub keeps the list
-  of the agents that it started in `$XDG_RUNTIME_DIR` and starts them again;
-  `shutdown` frame and orphan delay to end a daemon; protocol version in
-  `hello`.
-- Status: planned.
+- Done:
+  - `internal/cli/detached.go`: `agent --hub stdio` attaches to the daemon
+    on `DIR/agent-NAME.sock`, and starts it (`--daemon`, own session, lock
+    file) if none answers. `agent.Listen` serves the daemon's connections,
+    the newest one wins.
+  - `internal/hub/launched.go`: the launched-agents file, `RestoreLaunched`
+    at hub startup, `StopAgent` (`DELETE /api/agents/NAME`,
+    `claude-hub vk --stop`). The end of a launched agent's stream leaves its
+    sessions `disconnected`, not `exited`.
+  - Agent: `shutdown` frame, `--orphan-timeout`; `hello` carries `version`
+    and `build` (`internal/build`: the hash of the binary).
+  - `task start`: the hub in the background, log in
+    `$XDG_RUNTIME_DIR/claude-hub.log`.
+- Verified (e2e, with hubs and agents as processes):
+  `TestLaunchedAgentSurvivesHub` (handoff to a hub with no `--launch`, then
+  `SIGKILL` and a new hub: same session, complete log, new messages),
+  `TestAttachStartsOneDaemon`, `TestOrphanTimeout`,
+  `TestOrphanTimeoutNoHub`, `TestStopAgent`, `TestStopAgentVersions`;
+  `TestVK` and `TestLaunchStdio` now run detached agents.
+  `go test -race -count=3 ./...` passes and leaves no daemon; macOS
+  cross-build passes. `task start` tried by hand (start, takeover, bad
+  option).
+- **Not verified with the real `vk`**: no VM runs from the Claude sandbox.
+  Open assumption: a process in its own session, with no descriptor of the
+  `vk exec` stream, survives the end of `vk exec`. If the guest agent kills
+  the whole process tree of the command, the daemon dies with the stream
+  and the sessions end as before this step.
+- Status: done, real-vk check open.

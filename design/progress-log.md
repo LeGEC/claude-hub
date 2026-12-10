@@ -81,3 +81,28 @@
 - `TestHubRejectsBadOptions` ran the hub with the real `XDG_RUNTIME_DIR`:
   on a developer machine, it would probe the running hub. It now uses a
   temporary directory, and the hub checks `--agents` before the lock.
+
+## 2026-12-10 — Self-improving loop: detached agents
+
+- Goal of the day (user): use claude-hub to develop claude-hub. Four
+  points: (1) launched agents survive the hub, (2) a command that triggers
+  the handoff, (3) rollback of a broken build, (4) agents of another build.
+- Point 1, first idea: a relay process on the host between the hub socket
+  and the stdio of `vk exec`. User's idea, kept: the agent itself stays,
+  buffers, and waits for the next hub. Only the hub side can create a stdio
+  stream, so the agent became a daemon behind a small attach process, and
+  the hub dials again from a file in `$XDG_RUNTIME_DIR`.
+- The goal tests were written after the first implementation, not before:
+  they passed at the first run. One flake under the race detector, in the
+  test: the second `vk --stop` ran before the hub noticed that the agent
+  had gone (`waitNoAgent`).
+- On `shutdown`, the first version returned from `Serve` and then killed
+  the sessions: the exit entries had no connection to travel on, and the
+  hub showed `disconnected` for ever. Now the agent kills and waits while
+  connected.
+- Blocker: no vk VM can run from the Claude sandbox, so the survival of the
+  daemon after `vk exec` ends is not checked (STEPS 10).
+- `task start` (user request during the step): first version printed an
+  empty line at the first start (`grep -c` on a missing file prints
+  nothing) and waited 15 s for a hub that had failed at once. Now it counts
+  the `claude-hub: ` lines of the log.
