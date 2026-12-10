@@ -21,7 +21,12 @@ func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	static, _ := fs.Sub(webFS, "web")
 	files := http.FileServer(http.FS(static))
-	mux.Handle("GET /", files)
+	// no-cache: after an upgrade, the page reloads and must get the files
+	// of the new build (embedded files have no date to revalidate).
+	mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		files.ServeHTTP(w, r)
+	}))
 	mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, h.Agents()) })
 	mux.HandleFunc("POST /api/agents/{name}/upgrade", func(w http.ResponseWriter, r *http.Request) {
 		hash, err := h.UpgradeAgent(r.PathValue("name"))
