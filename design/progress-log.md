@@ -106,3 +106,22 @@
   empty line at the first start (`grep -c` on a missing file prints
   nothing) and waited 15 s for a hub that had failed at once. Now it counts
   the `claude-hub: ` lines of the log.
+
+## 2026-12-10 — Upgrade command
+
+- Agreed with the user: `claude-hub upgrade [BINARY]`. Changed while
+  writing the spec: the request names no file, and the hub runs only the
+  file of its `--upgrade-from`. Else the token would let its holder run any
+  program as the hub's user.
+- The hub starts its successor itself, rather than `upgrade` on the caller's
+  side: the new hub gets the environment and the output of the old one, and
+  the GUI button and the command share one path.
+- `build.Hash` read the file at the binary's path at the first call: after a
+  build in place, that is already the next build, and no upgrade would
+  show. It now reads `/proc/self/exe`.
+- The other Claude session of this repository edits `internal/hub/web/`.
+  The button was staged as blobs made from `HEAD` plus the three hunks
+  (`git hash-object -w`, `git update-index --cacheinfo`), so the commit
+  holds nothing of the other work.
+- Browser check: the first headless run printed no DOM (cold start of the
+  browser); the next ones did.

@@ -7,10 +7,17 @@ web GUI; an agent next to each Claude relays the session. See
 ## Build and test
 
 ```bash
+task fontawesome                                        # GUI icons, see below
 CGO_ENABLED=0 go build -o claude-hub ./cmd/claude-hub   # one static binary
 go test ./...
 CGO_ENABLED=1 go test -race ./...
 ```
+
+`task build` and `task test` run `task fontawesome` first. It downloads
+[Font Awesome Free](https://fontawesome.com) (pinned version and sha256 in
+`Taskfile.yml`) into `internal/hub/web/fontawesome/`, which is not in git;
+the binary embeds it, so the GUI needs no network. License: icons CC BY 4.0,
+fonts SIL OFL 1.1, code MIT (`internal/hub/web/fontawesome/LICENSE.txt`).
 
 ## Run
 
@@ -27,6 +34,12 @@ starts with `--launch`.
 `$XDG_RUNTIME_DIR/claude-hub.log`) and prints the URL. A hub that starts
 takes over from the running one, so the same command restarts the hub on a
 new build, with no failed connection.
+
+`task upgrade` runs `go vet`, the tests and the build, then
+`claude-hub upgrade`: the running hub starts the new binary with its own
+options, and the new hub takes over. The GUI shows a "Restart on new build"
+button while the binary on disk differs from the running one. With
+`hub --upgrade-from PATH`, the next build is read from another file.
 
 The agents that the hub starts (`--launch`, `--vk`) keep their sessions
 when the hub stops: each one is a daemon, and the next hub attaches to it

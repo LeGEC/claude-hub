@@ -55,7 +55,10 @@ A local orchestrator for Claude Code sessions:
 - One static binary (`CGO_ENABLED=0`) for both the hub and the agent, so that
   it can be copied into a sandbox or a VM with no runtime.
 - Go standard library only. No third-party dependency.
-- The GUI is static HTML/JS embedded in the binary (`go:embed`), no build step.
+- The GUI is static HTML/JS embedded in the binary (`go:embed`), with no JS build
+  step. The one asset fetched before the build is Font Awesome Free (the icons),
+  pinned by version and sha256 (`task fontawesome`); the binary embeds it, so
+  the GUI loads nothing from the network.
 - The hub listens on localhost by default. Every API call and every agent
   connection needs the hub token.
 

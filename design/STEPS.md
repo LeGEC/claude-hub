@@ -185,8 +185,21 @@
 
 - Goal: acceptance criteria 22–23: one command, or one click, hands the
   hub over to a new build with the same options.
-- Path: the hub records its options in the hub file and starts its own
-  successor (`POST /api/upgrade`) from the file of `--upgrade-from`, after
-  a preflight (`hub --check`); `claude-hub upgrade`, `task upgrade` and a
-  GUI button call it.
-- Status: planned.
+- Done: `internal/hub/upgrade.go` (`Version`, `Upgrade`: preflight with
+  `hub --check`, then the successor with the hub's options, token and
+  output), `GET /api/version`, `POST /api/upgrade`, `hub --upgrade-from`
+  and `--check`, `claude-hub upgrade`, `claude-hub version`, the hub file
+  with `pid`, `build`, `binary` and `args`, `task upgrade`, and the
+  "Restart on new build" button.
+- Verified:
+  - e2e: `TestUpgrade` (another build of the test binary: reported, started
+    by `claude-hub upgrade`, same URL, session continues, hub file updated;
+    the same build is refused), `TestUpgradePreflight` (a failing file is
+    not started and its output comes back), `TestHubCheck`.
+  - By hand: `task start`, a new file at the binary's path, `task upgrade`
+    (vet, tests, build, upgrade): new pid, same URL and token, the log
+    continues in the same file.
+  - Headless Chromium 110: the button is shown with another build in
+    `--upgrade-from`, hidden with the same build. The click is not tested
+    in a browser.
+- Status: done.

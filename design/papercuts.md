@@ -59,3 +59,17 @@
   nothing for a missing file.
 - A second request to an agent that just exited can still find it
   connected: the hub removes it when the read fails, not when it sends.
+- To commit a few hunks of a file that also holds somebody else's changes,
+  without `git add -p`: apply the same edit to `git show HEAD:FILE`, store
+  it with `git hash-object -w --stdin`, and stage it with
+  `git update-index --cacheinfo 100644,BLOB,FILE`.
+- A hub that another hub started (upgrade) keeps the stderr pipe of the
+  first one: in the e2e tests, `hubProc.exited` of the first hub closes
+  only when both have ended. Kill the successor from the pid of the hub
+  file.
+- Headless Chromium is in `~/.cache/ms-playwright/chromium-1045`:
+  `chrome --headless --no-sandbox --user-data-dir=DIR
+  --virtual-time-budget=6000 --dump-dom URL` prints the DOM after the
+  scripts ran. The first run can print nothing.
+- In a shell pattern, `?` matches any character: `${URL%%/?*}` does not
+  cut at `/?`. Write `/\?*`.
