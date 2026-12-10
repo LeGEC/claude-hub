@@ -7,3 +7,4 @@
   skipped there; run it on the host.
 - In the dev VM, `claude` is the bwrap wrapper script; the real binary is
   `docker/wabbuilder-bin/claude-bin`.
+- `go test -race` needs `CGO_ENABLED=1` here (the environment default is 0).

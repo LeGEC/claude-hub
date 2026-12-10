@@ -9,3 +9,7 @@
   tool call that needs approval is denied (`system/permission_denied`). With
   it, a `control_request` `can_use_tool` arrives and an `allow`
   `control_response` with `updatedInput` lets the tool run.
+- Step 1: wrote the e2e goal tests first (failed to build: no packages),
+  then wire/agent/hub/cli. All tests passed on the first run, also with
+  `-race`. The SSE handler first blocked until the first log entry; it now
+  sends the headers at once.
