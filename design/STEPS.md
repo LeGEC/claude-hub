@@ -75,7 +75,26 @@
 - Done: `updated_input` in the permissions call, the `question` state, GUI
   cards for `AskUserQuestion` (form) and `ExitPlanMode` (plan text).
 - Verified: `TestQuestion` (e2e, fake claude), `TestPendingPermissionLifecycle`.
-  By hand with the real claude 2.1.x (haiku): the `AskUserQuestion` request
+  By hand with the real claude 2.1.322 (haiku): the `AskUserQuestion` request
   arrives as specified, and an answer sent through the API comes back in
   Claude's reply. **The GUI cards are not verified in a browser.**
 - Status: done, browser check open.
+
+## 7. Rendered views
+
+- Goal: acceptance criterion 12.
+- Done: embedded plugin `internal/agent/plugin` (skill `render-html`),
+  written by the agent and loaded with `--plugin-dir`; the GUI renders
+  `hub-html` blocks in sandboxed `srcdoc` frames; `frame-src 'none'` header.
+- Verified:
+  - `TestMessageRoundTrip` (plugin files, `--plugin-dir`), `TestViewContainment`.
+  - Real claude 2.1.322 (haiku): the init event lists
+    `claude-hub:render-html`; "show me a bar chart" gave an SVG view.
+  - Headless Chromium 110, real GUI, a hostile view: opaque origin; access
+    to the parent page, `localStorage`, `sessionStorage`, cookies and
+    IndexedDB throws `SecurityError`; `fetch` to the hub API and to another
+    server fails; image, script, frame, pop-up, top navigation and
+    self-navigation send no request (checked on a listening server). The
+    height message resizes the frame. Screenshot checked.
+- **Not verified in Firefox or Safari.**
+- Status: done.

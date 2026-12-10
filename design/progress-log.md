@@ -45,3 +45,9 @@
   `allow` with `updatedInput.answers`. Checked with the real claude: the
   reply was `CHOSEN=Blue`. Fixed `.permission { background }` in style.css
   (`var(--surface)7e6`, left by the colour-variable change).
+- Rendered views: skill in a plugin embedded in the agent. First try wrote
+  the plugin in the user cache directory: read-only in the Claude sandbox,
+  so now a temporary directory per agent. Haiku ignored the skill (drew
+  ASCII art) until the description said that the user reads the session in
+  a GUI that renders HTML. Containment tested with headless Chromium driven
+  over CDP from node (no playwright package here).

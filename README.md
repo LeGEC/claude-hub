@@ -50,6 +50,15 @@ as `vk exec` does. The hub binary must run in the guest: build it with
 which the hub writes (URL and token, mode 0600). With `--hub URL`, it uses
 `CLAUDE_HUB_TOKEN` instead.
 
+### Rendered views
+
+Each session loads the `claude-hub:render-html` skill: Claude can show a
+chart, a diagram or a small interactive widget (HTML, CSS, SVG, JavaScript)
+in the transcript. The view runs in a sandboxed frame with no access to the
+GUI page, to the hub or to the network; see "Rendered views" in the spec.
+With a sandbox wrapper that hides `/tmp` from Claude, give the agent
+`--plugin-dir DIR` with a directory that Claude can read.
+
 An agent that connects with `unix:` or `tcp:` keeps its sessions when the
 hub stops, and connects again when the hub is back. The sessions of a
 launched agent (`--launch`, `--vk`, `claude-hub vk`) end with the hub.

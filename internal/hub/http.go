@@ -81,6 +81,10 @@ func (h *Hub) Handler() http.Handler {
 // guard checks the Host header and the token, and handles the /?token= login.
 func (h *Hub) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The GUI shows HTML from Claude in sandboxed srcdoc frames (app.js).
+		// No frame may load a URL: a rendered view cannot navigate itself
+		// to send data out. A srcdoc frame inherits this policy too.
+		w.Header().Set("Content-Security-Policy", "frame-src 'none'")
 		if !loopbackHost(r.Host) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return

@@ -1,0 +1,5 @@
+{
+  "name": "claude-hub",
+  "description": "Skills for Claude sessions that run under claude-hub.",
+  "version": "0.1.0"
+}

@@ -27,7 +27,7 @@ import (
 
 const usage = `usage:
   claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]...
-  claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND]
+  claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
   claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] VM
 
 The token comes from CLAUDE_HUB_TOKEN. The hub generates one if it is unset.
@@ -163,10 +163,11 @@ func runAgent(ctx context.Context, args []string) error {
 	hubAddr := fs.String("hub", "", "hub address: unix:PATH, tcp:HOST:PORT or stdio")
 	name := fs.String("name", "", "agent name (default: host name)")
 	claude := fs.String("claude", "claude", "command that runs claude, split on spaces (may be a sandbox wrapper)")
+	pluginDir := fs.String("plugin-dir", "", "where to write the plugin that claude loads (default: a temporary directory)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg := agent.Config{Name: *name, Token: os.Getenv("CLAUDE_HUB_TOKEN"), Claude: strings.Fields(*claude)}
+	cfg := agent.Config{Name: *name, Token: os.Getenv("CLAUDE_HUB_TOKEN"), Claude: strings.Fields(*claude), PluginDir: *pluginDir}
 	if cfg.Name == "" {
 		cfg.Name, _ = os.Hostname()
 	}

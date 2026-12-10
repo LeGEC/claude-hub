@@ -5,13 +5,17 @@ package agent
 import (
 	"bufio"
 	"context"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +27,45 @@ type Config struct {
 	Name   string   // name shown in the hub
 	Token  string   // hub token
 	Claude []string // command that runs claude; may be a sandbox wrapper
+	// PluginDir is where the agent writes its Claude Code plugin (the skills
+	// for the hub GUI). Claude must see this path, also through a sandbox
+	// wrapper. Default: a temporary directory, removed by Close.
+	PluginDir string
+}
+
+// pluginFS is the Claude Code plugin that each session loads.
+//
+//go:embed all:plugin
+var pluginFS embed.FS
+
+// writePlugin writes the plugin files and returns their directory. a.mu must be held.
+func (a *Agent) writePlugin() (string, error) {
+	dir := a.cfg.PluginDir
+	if dir == "" {
+		if a.tmpPlugin == "" {
+			tmp, err := os.MkdirTemp("", "claude-hub-plugin-")
+			if err != nil {
+				return "", err
+			}
+			a.tmpPlugin = tmp
+		}
+		dir = a.tmpPlugin
+	}
+	err := fs.WalkDir(pluginFS, "plugin", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dir, strings.TrimPrefix(path, "plugin"))
+		if d.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		data, err := pluginFS.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0o644)
+	})
+	return dir, err
 }
 
 // ErrRefused means that the hub refused the agent (bad token, name in use).
@@ -54,10 +97,11 @@ type Agent struct {
 
 	// mu guards everything below. Log appends and their sends to the hub
 	// happen under mu, so the hub receives each log in order.
-	mu       sync.Mutex
-	conn     *wire.Conn // current hub connection, or nil
-	sessions map[string]*session
-	order    []string
+	mu        sync.Mutex
+	conn      *wire.Conn // current hub connection, or nil
+	sessions  map[string]*session
+	order     []string
+	tmpPlugin string // temporary plugin directory, if one was made
 }
 
 // New returns an agent with no session.
@@ -168,8 +212,13 @@ func (a *Agent) Close() {
 			_ = s.cmd.Process.Kill()
 		}
 	}
+	tmp := a.tmpPlugin
+	a.tmpPlugin = ""
 	a.mu.Unlock()
 	a.wg.Wait()
+	if tmp != "" {
+		_ = os.RemoveAll(tmp)
+	}
 }
 
 // appendLocked adds a log entry and sends it to the hub, if connected. a.mu must be held.
@@ -205,6 +254,12 @@ func (a *Agent) start(f wire.Frame) {
 	}
 	if f.Resume != "" {
 		args = append(args, "--resume", f.Resume)
+	}
+	// Written again for each session: a cleaner can empty a temporary directory.
+	if dir, err := a.writePlugin(); err != nil {
+		log.Printf("plugin not written, the session has no hub skill: %v", err)
+	} else {
+		args = append(args, "--plugin-dir", dir)
 	}
 	cmd := exec.Command(a.cfg.Claude[0], args...)
 	cmd.Dir = f.Cwd

@@ -55,6 +55,8 @@ header { padding: 10px 16px; border-bottom: 1px solid var(--border); background:
 .question label { display: block; padding: 2px 0; cursor: pointer; }
 .question label input { margin-right: 6px; }
 .question input.other { width: 100%; margin-top: 4px; padding: 4px; font: inherit; }
+.view { background: var(--surface); border: 1px solid var(--asst-border); white-space: normal; }
+.view iframe { display: block; width: 100%; height: 150px; border: 0; }
 .plan { white-space: pre-wrap; margin-top: 4px; padding: 6px 8px; background: var(--surface); border-radius: 6px; max-height: 400px; overflow: auto; }
 pre { margin: 4px 0 0; white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; max-height: 300px; overflow: auto; }
 summary { cursor: pointer; }

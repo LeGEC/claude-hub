@@ -33,7 +33,15 @@ func TestMain(m *testing.M) {
 	case "cli":
 		os.Exit(cli.Main(os.Args[1:]))
 	}
-	os.Exit(m.Run())
+	// Agents that the tests kill leave their temporary plugin directory.
+	tmp, err := os.MkdirTemp("", "claude-hub-e2e-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("TMPDIR", tmp)
+	code := m.Run()
+	_ = os.RemoveAll(tmp)
+	os.Exit(code)
 }
 
 // fakeClaude imitates `claude -p --input-format stream-json --output-format stream-json`.
@@ -359,6 +367,14 @@ func TestMessageRoundTrip(t *testing.T) {
 	for _, want := range []string{"-p", "--permission-prompt-tool\nstdio", "--model\nhaiku"} {
 		if !strings.Contains(string(args), want) {
 			t.Errorf("claude args %q lack %q", args, want)
+		}
+	}
+	// AC12: the session loads the agent's plugin, with the render-html skill.
+	_, plugin, _ := strings.Cut(string(args), "--plugin-dir\n")
+	plugin, _, _ = strings.Cut(plugin, "\n")
+	for _, f := range []string{".claude-plugin/plugin.json", "skills/render-html/SKILL.md"} {
+		if _, err := os.Stat(filepath.Join(plugin, f)); plugin == "" || err != nil {
+			t.Errorf("plugin dir %q lacks %s: %v", plugin, f, err)
 		}
 	}
 	var sessions []struct {

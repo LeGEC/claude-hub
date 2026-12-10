@@ -161,7 +161,7 @@ function render(entry) {
       break;
     case "assistant":
       for (const c of d.message.content) {
-        if (c.type === "text") add(el("div", "msg assistant", c.text));
+        if (c.type === "text") renderAssistantText(c.text);
         else if (c.type === "tool_use") add(el("div", "msg tool")).append(details(toolSummary(c.name, c.input), JSON.stringify(c.input, null, 2)));
         else if (c.type === "thinking" && c.thinking) add(el("div", "msg tool")).append(details("Thinking", c.thinking));
       }
@@ -187,6 +187,54 @@ function render(entry) {
       break;
   }
 }
+
+// --- Rendered views (the render-html skill) ---
+//
+// Claude's HTML is untrusted. It runs in an iframe with sandbox="allow-scripts"
+// and no allow-same-origin: the document has an opaque origin, so its scripts
+// cannot reach this page (DOM, variables), the hub's cookie or storage, and
+// its requests to the hub API carry no credentials. The policy below also
+// cuts its network access. The only channel to this page is postMessage,
+// used for the height.
+
+const VIEW_BLOCK = /```hub-html[^\n]*\n([\s\S]*?)\n```/g;
+const VIEW_MAX_HEIGHT = 800;
+const VIEW_HEAD = `<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; form-action 'none'; base-uri 'none'">
+<style>:root { color-scheme: light dark; } body { margin: 8px; font: 14px/1.45 system-ui, sans-serif; }</style>
+<script>new ResizeObserver(() => parent.postMessage({ hubViewHeight: document.documentElement.scrollHeight }, "*")).observe(document.documentElement);</script>
+`;
+
+function renderAssistantText(text) {
+  let last = 0;
+  for (const m of text.matchAll(VIEW_BLOCK)) {
+    const before = text.slice(last, m.index).trim();
+    if (before) add(el("div", "msg assistant", before));
+    renderView(m[1]);
+    last = m.index + m[0].length;
+  }
+  const rest = last ? text.slice(last).trim() : text;
+  if (rest) add(el("div", "msg assistant", rest));
+}
+
+function renderView(html) {
+  const card = add(el("div", "msg view"));
+  const frame = card.appendChild(el("iframe"));
+  frame.setAttribute("sandbox", "allow-scripts"); // never add allow-same-origin
+  frame.referrerPolicy = "no-referrer";
+  frame.title = "View rendered from Claude's reply";
+  frame.srcdoc = VIEW_HEAD + html;
+  card.append(details("HTML source", html));
+}
+
+// A view reports its height. The message is untrusted: only a number is used.
+window.addEventListener("message", (ev) => {
+  const h = ev.data && typeof ev.data === "object" ? ev.data.hubViewHeight : null;
+  if (typeof h !== "number" || !(h > 0)) return;
+  for (const frame of document.querySelectorAll(".view iframe")) {
+    if (frame.contentWindow === ev.source) frame.style.height = `${Math.min(Math.ceil(h), VIEW_MAX_HEIGHT)}px`;
+  }
+});
 
 // What the hub sent to claude: user messages, permission answers, interrupts.
 function renderInput(d) {
