@@ -331,3 +331,16 @@
 - Not covered: `hub --vk-allow-self-upgrade` by a test (it sets the same
   field as `vk --allow-self-upgrade`).
 - Status: done.
+
+## 16. The hub upgrades itself only on request
+
+- Goal: acceptance criterion 35: the hub replaces itself (upgrade,
+  revert) only with `hub --allow-self-upgrade`.
+- Done: `Config.AllowSelfUpgrade`; `Upgrade` and `Revert` answer 409
+  that names the option; `self_upgrade` in `GET /api/version`; the GUI
+  hides "Restart on new build" and "Revert" without it; `task start` and
+  `task run` pass the option, so `task upgrade` keeps working.
+- Verified: e2e `TestUpgradeNeedsFlag` (409 for both, `claude-hub
+  upgrade` exits 1, same hub and build); `TestUpgrade` and
+  `TestUpgradePreflight` run with the option.
+- Status: done.

@@ -624,6 +624,12 @@ again, and each one attaches to its daemon), and the hub's copy of the logs
 The hub starts its own successor, so that one click, or one command from a
 session, runs a new build:
 
+- Only with `--allow-self-upgrade`. Without it, `POST /api/upgrade` and
+  `POST /api/revert` answer 409, and the GUI shows neither "Restart on
+  new build" nor "Revert". A hub that the user starts still takes over
+  (see "Hub handoff"): that is not the hub replacing itself. The option
+  is among the options that the new hub gets, so it stays on.
+
 - `--upgrade-from PATH` names the binary of the next build. Default: the
   path of the running binary (a build in place replaces the file; the
   running process keeps the old one).
@@ -692,9 +698,9 @@ be a loopback name or address (protection against DNS rebinding).
 | `POST /api/sessions/{id}/move` | `{agent}` | `{id}`: the new session, on that agent, which resumes the Claude session. 409 if the session has no Claude session id yet. |
 | `POST /api/vk` | `{vm, name, user, claude, orphan_timeout, allow_self_upgrade}` | `{agent}`, when the agent in the VM is connected |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. Each one is `{seq, src, data, time}`; `time` (Unix milliseconds) is absent if the agent did not give it. |
-| `GET /api/version` | | `{build, version, upgrade_from, upgrade_build, upgrade_available, previous_build, revert_available, os, arch}`: this hub, the file of `--upgrade-from`, and the file of `--previous`. |
-| `POST /api/upgrade` | | 202 `{build}`: the hub of the new build is taking over. 409: no upgrade is available, or one is in progress. 502: the preflight failed, with its output. |
-| `POST /api/revert` | | As `POST /api/upgrade`, to the build of `--previous`. 409: no revert is available, or an upgrade is in progress. |
+| `GET /api/version` | | `{build, version, upgrade_from, upgrade_build, upgrade_available, self_upgrade, previous_build, revert_available, os, arch}` (`self_upgrade`: the hub runs with `--allow-self-upgrade`): this hub, the file of `--upgrade-from`, and the file of `--previous`. |
+| `POST /api/upgrade` | | 202 `{build}`: the hub of the new build is taking over. 409: no `--allow-self-upgrade`, no upgrade is available, or one is in progress. 502: the preflight failed, with its output. |
+| `POST /api/revert` | | As `POST /api/upgrade`, to the build of `--previous`. 409: no `--allow-self-upgrade`, no revert is available, or an upgrade is in progress. |
 
 With `allow`, the tool runs with `updated_input`, or with the input of the
 request when `updated_input` is absent.
@@ -819,7 +825,8 @@ directory, the age and the id, and a Resume or Open button. The
 agent of the selected session), open the same list for one agent, with a
 link to all the agents, and from there a link back to that agent. A "Restart on new build" button
 appears in the side bar while an upgrade is available, and a "Revert to
-the previous build" link while a revert is available (it asks for a
+the previous build" link while a revert is available, both only when the
+hub runs with `--allow-self-upgrade` (it asks for a
 confirmation). The GUI asks `GET /api/version` every 2 s (every 300 ms
 after its own upgrade or revert): when another build than the one of
 its first answer serves, the page reloads, so it runs the code of the new
@@ -999,6 +1006,10 @@ the stream-json protocol.
     keeps its build and its sessions; an `upgrade` frame that reaches it
     anyway gets an `error`. With the option (also through `vk
     --allow-self-upgrade`), the upgrade works, and again after it.
+35. A hub without `--allow-self-upgrade` reports `self_upgrade: false`,
+    refuses `POST /api/upgrade` and `POST /api/revert` with 409 (and
+    `claude-hub upgrade` exits with 1), and continues to serve with its
+    build. With the option, the upgrade and the revert work.
 
 ## Open questions
 

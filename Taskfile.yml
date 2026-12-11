@@ -40,7 +40,7 @@ tasks:
     desc: "Build if needed, then run the hub (extra hub options after --, e.g. task run -- --vk myvm)"
     deps: [build]
     cmds:
-      - "{{.BIN}} hub --agents unix:{{.SOCK}} {{.CLI_ARGS}}"
+      - "{{.BIN}} hub --agents unix:{{.SOCK}} --allow-self-upgrade {{.CLI_ARGS}}"
 
   start:
     desc: "Build if needed, then start the hub in the background; it takes over from a running hub (extra hub options after --)"
@@ -51,7 +51,7 @@ tasks:
         # The hub prints "claude-hub: GUI at URL" when it serves, or "claude-hub: ERROR" and exits.
         lines() { grep -c '^claude-hub: ' "{{.LOG}}" 2>/dev/null || true; }
         before=$(lines)
-        $(command -v setsid) nohup {{.BIN}} hub --agents unix:{{.SOCK}} {{.CLI_ARGS}} >>"{{.LOG}}" 2>&1 </dev/null &
+        $(command -v setsid) nohup {{.BIN}} hub --agents unix:{{.SOCK}} --allow-self-upgrade {{.CLI_ARGS}} >>"{{.LOG}}" 2>&1 </dev/null &
         for i in $(seq 450); do
           if [ "$(lines)" != "${before:-0}" ]; then
             last=$(grep '^claude-hub: ' "{{.LOG}}" | tail -n 1)

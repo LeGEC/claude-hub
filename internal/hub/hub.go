@@ -38,6 +38,9 @@ type Config struct {
 	// VKAllowSelfUpgrade starts the agents in vk microVMs with
 	// --allow-self-upgrade, also when the request does not ask for it.
 	VKAllowSelfUpgrade bool
+	// AllowSelfUpgrade lets the hub hand over to another build on request
+	// (Upgrade, Revert). A hub that a user starts takes over anyway.
+	AllowSelfUpgrade bool
 	// UpgradeFrom is the binary of the next build, and Args the options of
 	// the hub command: an upgrade runs "UpgradeFrom hub Args".
 	UpgradeFrom string

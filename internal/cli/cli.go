@@ -32,7 +32,7 @@ import (
 
 const usage = `usage:
   claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
-                   [--orphan-timeout D] [--vk-allow-self-upgrade] [--upgrade-from PATH] [--previous PATH] [--probation D] [--check]
+                   [--orphan-timeout D] [--allow-self-upgrade] [--vk-allow-self-upgrade] [--upgrade-from PATH] [--previous PATH] [--probation D] [--check]
   claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
                    [--orphan-timeout D] [--state-dir DIR] [--allow-self-upgrade]
   claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] [--allow-self-upgrade] VM
@@ -49,7 +49,8 @@ socket (default $XDG_RUNTIME_DIR/claude-hub.ctl), if it has its token.
 An agent with "--hub stdio" keeps its sessions in a daemon, which outlives
 the hub: the next hub attaches to it again. "vk --stop" ends it, and so
 does --orphan-timeout (default 30m with stdio) with no hub.
-"upgrade" asks the running hub to start the binary of its --upgrade-from
+"upgrade" asks the running hub, if it runs with --allow-self-upgrade, to
+start the binary of its --upgrade-from
 (default: its own path, for a build in place) with its own options; the new
 hub takes over. Before, the hub keeps its own binary in --previous (default:
 claude-hub/hub-previous in the user cache directory): "upgrade --revert"
@@ -151,6 +152,7 @@ func runHub(ctx context.Context, args []string) error {
 	fs.Var(&agentAddrs, "agents", "agent listener, unix:PATH or tcp:ADDR (repeatable)")
 	fs.Var(&launches, "launch", "NAME=COMMAND: start an agent that speaks on its stdio (repeatable)")
 	orphan := fs.String("orphan-timeout", "", "the --orphan-timeout of the agents started in vk microVMs (default: the agent's)")
+	selfUpgrade := fs.Bool("allow-self-upgrade", false, "let the hub replace itself on request (claude-hub upgrade [--revert], the GUI's Restart on new build and Revert); without it, it refuses")
 	vkSelfUpgrade := fs.Bool("vk-allow-self-upgrade", false, "start the agents in vk microVMs with --allow-self-upgrade")
 	upgradeFrom := fs.String("upgrade-from", self, "the binary that `claude-hub upgrade` starts in place of this hub")
 	previous := fs.String("previous", defaultPreviousPath(), "where an upgrade keeps the running binary, for `claude-hub upgrade --revert` ('' for no revert)")
@@ -225,7 +227,7 @@ func runHub(ctx context.Context, args []string) error {
 	}
 
 	r.h = hub.New(hub.Config{Token: r.token, Context: ctx, LaunchedFile: launchedFilePath(), OrphanTimeout: *orphan,
-		VKAllowSelfUpgrade: *vkSelfUpgrade, UpgradeFrom: *upgradeFrom, PreviousFile: *previous, Args: args})
+		AllowSelfUpgrade: *selfUpgrade, VKAllowSelfUpgrade: *vkSelfUpgrade, UpgradeFrom: *upgradeFrom, PreviousFile: *previous, Args: args})
 	for first := true; ; first = false {
 		back, err := r.serve(ctx, &ls, pred, first, func() { unlock() })
 		ls.closeInherited()

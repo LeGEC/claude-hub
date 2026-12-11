@@ -37,7 +37,10 @@ new build, with no failed connection.
 
 `task upgrade` runs `go vet`, the tests and the build, then
 `claude-hub upgrade`: the running hub starts the new binary with its own
-options, and the new hub takes over. The GUI shows a "Restart on new build"
+options, and the new hub takes over. A hub replaces itself only if it runs
+with `--allow-self-upgrade` (`task start` and `task run` pass it); without
+it, `claude-hub upgrade`, the revert and their GUI buttons are refused, and
+a restart of the hub (`task start`) is the way to a new build. The GUI shows a "Restart on new build"
 button while the binary on disk differs from the running one. With
 `hub --upgrade-from PATH`, the next build is read from another file.
 Before an upgrade, the hub keeps its own binary (`hub --previous PATH`):

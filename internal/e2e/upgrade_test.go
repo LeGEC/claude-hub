@@ -22,6 +22,7 @@ type versionInfo struct {
 	UpgradeAvailable bool   `json:"upgrade_available"`
 	PreviousBuild    string `json:"previous_build"`
 	RevertAvailable  bool   `json:"revert_available"`
+	SelfUpgrade      bool   `json:"self_upgrade"`
 }
 
 // newBuild writes "another build" of the test binary: the same program,
@@ -62,7 +63,8 @@ func TestUpgrade(t *testing.T) {
 	next, nextHash := newBuild(t)
 	sock := filepath.Join(dir, "agents.sock")
 	previous := filepath.Join(dir, "previous")
-	a := startHub(t, dir, "tok", "--http", "127.0.0.1:0", "--agents", "unix:"+sock, "--upgrade-from", next, "--previous", previous)
+	a := startHub(t, dir, "tok", "--http", "127.0.0.1:0", "--agents", "unix:"+sock, "--upgrade-from", next, "--previous", previous,
+		"--allow-self-upgrade")
 	killHubOfFile(t, dir)
 	e := &env{t: t, token: "tok", base: a.waitServing()}
 	e.startAgentProcess("box", "unix:"+sock)
@@ -74,7 +76,7 @@ func TestUpgrade(t *testing.T) {
 
 	var v versionInfo
 	e.call("GET", "/api/version", nil, &v)
-	if !v.UpgradeAvailable || v.UpgradeBuild != nextHash || v.UpgradeFrom != next || v.Build == nextHash || v.Build == "" || v.RevertAvailable {
+	if !v.SelfUpgrade || !v.UpgradeAvailable || v.UpgradeBuild != nextHash || v.UpgradeFrom != next || v.Build == nextHash || v.Build == "" || v.RevertAvailable {
 		t.Fatalf("version before the upgrade: %+v, next build %s", v, nextHash)
 	}
 	first := v.Build
@@ -84,7 +86,7 @@ func TestUpgrade(t *testing.T) {
 		t.Fatalf("claude-hub upgrade: exit code %d", code)
 	}
 	e.call("GET", "/api/version", nil, &v) // the same URL
-	if v.Build != nextHash || v.UpgradeAvailable || !v.RevertAvailable || v.PreviousBuild != first {
+	if v.Build != nextHash || v.UpgradeAvailable || !v.RevertAvailable || v.PreviousBuild != first || !v.SelfUpgrade {
 		t.Fatalf("version after the upgrade: %+v, want build %s, previous %s", v, nextHash, first)
 	}
 	var info struct {
@@ -134,6 +136,45 @@ func TestUpgrade(t *testing.T) {
 	}
 }
 
+// A hub without --allow-self-upgrade reports the upgrade, but refuses to
+// upgrade or revert itself, and keeps serving.
+func TestUpgradeNeedsFlag(t *testing.T) {
+	dir := t.TempDir()
+	next, nextHash := newBuild(t)
+	previous := filepath.Join(dir, "previous")
+	if err := os.WriteFile(previous, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := startHub(t, dir, "tok", "--http", "127.0.0.1:0", "--upgrade-from", next, "--previous", previous)
+	e := &env{t: t, token: "tok", base: a.waitServing()}
+	var v versionInfo
+	e.call("GET", "/api/version", nil, &v)
+	if v.SelfUpgrade || !v.UpgradeAvailable || v.UpgradeBuild != nextHash || !v.RevertAvailable {
+		t.Fatalf("version: %+v, want an upgrade and a revert, but no self upgrade", v)
+	}
+	for _, path := range []string{"/api/upgrade", "/api/revert"} {
+		resp := e.request("POST", path, nil)
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 409 || !strings.Contains(b.String(), "--allow-self-upgrade") {
+			t.Errorf("POST %s: %d %q, want 409 that names --allow-self-upgrade", path, resp.StatusCode, b.String())
+		}
+	}
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	if code := cli.Main([]string{"upgrade"}); code != 1 {
+		t.Errorf("claude-hub upgrade: exit code %d, want 1", code)
+	}
+	var after versionInfo
+	e.call("GET", "/api/version", nil, &after) // the same hub
+	if after.Build != v.Build {
+		t.Errorf("build after the refusals: %s, want %s", after.Build, v.Build)
+	}
+	if a.cmd.ProcessState != nil {
+		t.Errorf("the hub exited: %v", a.cmd.ProcessState)
+	}
+}
+
 // AC23: a file that fails the preflight is not started.
 func TestUpgradePreflight(t *testing.T) {
 	dir := t.TempDir()
@@ -141,7 +182,7 @@ func TestUpgradePreflight(t *testing.T) {
 	if err := os.WriteFile(broken, []byte("#!/bin/sh\necho this build is broken >&2\nexit 3\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	a := startHub(t, dir, "tok", "--http", "127.0.0.1:0", "--upgrade-from", broken)
+	a := startHub(t, dir, "tok", "--http", "127.0.0.1:0", "--upgrade-from", broken, "--allow-self-upgrade")
 	e := &env{t: t, token: "tok", base: a.waitServing()}
 	resp := e.request("POST", "/api/upgrade", nil)
 	var b bytes.Buffer

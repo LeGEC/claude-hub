@@ -1925,13 +1925,14 @@ async function refreshVersion() {
     hubVersion = v;
     if (changed) renderAgents(agentList); // the agents' upgrade buttons depend on the hub's build
     const button = $("#upgrade");
-    button.hidden = !v.upgrade_available;
-    button.title = v.upgrade_available
+    // A hub without --allow-self-upgrade refuses both: no button.
+    button.hidden = !(v.self_upgrade && v.upgrade_available);
+    button.title = !button.hidden
       ? `The hub runs build ${v.build}. Start build ${v.upgrade_build} (${v.upgrade_from}) in its place; the sessions continue.`
       : "";
     const revert = $("#revert");
-    revert.hidden = !v.revert_available;
-    revert.title = v.revert_available
+    revert.hidden = !(v.self_upgrade && v.revert_available);
+    revert.title = !revert.hidden
       ? `The hub runs build ${v.build}. Start the build that ran before the last upgrade, ${v.previous_build}, in its place; the sessions continue.`
       : "";
   } catch (err) {
@@ -1959,7 +1960,7 @@ async function handOver(button, path) {
 
 $("#upgrade").onclick = () => handOver($("#upgrade"), "/api/upgrade");
 $("#revert").onclick = async () => {
-  if (!hubVersion?.revert_available) return;
+  if (!hubVersion?.self_upgrade || !hubVersion.revert_available) return;
   if (!await ask({
     title: `Revert the hub to build ${hubVersion.previous_build}?`,
     text: `The hub runs build ${hubVersion.build}. The sessions continue. The agents keep their build: upgrade them from their cards if needed.`,

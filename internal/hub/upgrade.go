@@ -35,6 +35,7 @@ type VersionInfo struct {
 	UpgradeFrom      string `json:"upgrade_from"`      // the file of --upgrade-from
 	UpgradeBuild     string `json:"upgrade_build"`     // its hash, if it can be read
 	UpgradeAvailable bool   `json:"upgrade_available"` // the two hashes differ
+	SelfUpgrade      bool   `json:"self_upgrade"`      // the hub runs with --allow-self-upgrade: upgrade and revert work
 	PreviousBuild    string `json:"previous_build"`    // the build before the last upgrade, if it is kept
 	RevertAvailable  bool   `json:"revert_available"`  // it differs from the running build
 	OS               string `json:"os"`                // the platform of the hub: an agent upgrade needs the same
@@ -68,7 +69,8 @@ func (f *fileHash) get(path string) string {
 // Version returns the build of this hub, of the upgrade file and of the
 // previous build.
 func (h *Hub) Version() VersionInfo {
-	v := VersionInfo{Version: wire.Version, UpgradeFrom: h.cfg.UpgradeFrom, OS: runtime.GOOS, Arch: runtime.GOARCH}
+	v := VersionInfo{Version: wire.Version, UpgradeFrom: h.cfg.UpgradeFrom, OS: runtime.GOOS, Arch: runtime.GOARCH,
+		SelfUpgrade: h.cfg.AllowSelfUpgrade}
 	v.Build, _ = build.Hash()
 	h.upMu.Lock()
 	v.UpgradeBuild = h.upFile.get(h.cfg.UpgradeFrom)
@@ -84,6 +86,9 @@ func (h *Hub) Version() VersionInfo {
 // running binary is kept as the previous build, for a revert. Upgrade
 // returns the new build when the takeover begins.
 func (h *Hub) Upgrade() (string, error) {
+	if err := h.selfUpgradeAllowed(); err != nil {
+		return "", err
+	}
 	v := h.Version()
 	if !v.UpgradeAvailable {
 		return "", conflictError(fmt.Sprintf("no upgrade available: %s is build %q, the hub runs build %q",
@@ -92,10 +97,22 @@ func (h *Hub) Upgrade() (string, error) {
 	return h.handOver(v.UpgradeFrom, v.UpgradeBuild, true)
 }
 
+// selfUpgradeAllowed refuses Upgrade and Revert to a hub without --allow-self-upgrade.
+func (h *Hub) selfUpgradeAllowed() error {
+	if !h.cfg.AllowSelfUpgrade {
+		return conflictError("the hub does not upgrade itself: it was not started with --allow-self-upgrade " +
+			"(start the new build by hand: it takes over)")
+	}
+	return nil
+}
+
 // Revert starts the hub of the previous build, as Upgrade does. The
 // previous build stays as it is: after a revert, the upgrade file is again
 // an upgrade.
 func (h *Hub) Revert() (string, error) {
+	if err := h.selfUpgradeAllowed(); err != nil {
+		return "", err
+	}
 	v := h.Version()
 	if !v.RevertAvailable {
 		return "", conflictError(fmt.Sprintf("no revert available: the previous build is %q, the hub runs build %q",
