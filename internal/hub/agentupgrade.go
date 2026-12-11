@@ -34,6 +34,9 @@ func (h *Hub) UpgradeAgent(name string) (string, error) {
 	if err := a.needVersion(3); err != nil {
 		return "", err
 	}
+	if !a.upgradable {
+		return "", conflictError(fmt.Sprintf("agent %q does not accept upgrades in place: it was not started with --allow-self-upgrade", name))
+	}
 	if a.os != runtime.GOOS || a.arch != runtime.GOARCH {
 		return "", conflictError(fmt.Sprintf("agent %q runs on %s/%s: the hub has only its own binary, for %s/%s",
 			name, a.os, a.arch, runtime.GOOS, runtime.GOARCH))

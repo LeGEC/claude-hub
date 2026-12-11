@@ -32,10 +32,10 @@ import (
 
 const usage = `usage:
   claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
-                   [--orphan-timeout D] [--upgrade-from PATH] [--previous PATH] [--probation D] [--check]
+                   [--orphan-timeout D] [--vk-allow-self-upgrade] [--upgrade-from PATH] [--previous PATH] [--probation D] [--check]
   claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
-                   [--orphan-timeout D] [--state-dir DIR]
-  claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] VM
+                   [--orphan-timeout D] [--state-dir DIR] [--allow-self-upgrade]
+  claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] [--allow-self-upgrade] VM
   claude-hub vk    [--hub URL] [--name NAME] --stop VM
   claude-hub upgrade [--hub URL] [--agent NAME | --revert]
   claude-hub version
@@ -55,7 +55,9 @@ hub takes over. Before, the hub keeps its own binary in --previous (default:
 claude-hub/hub-previous in the user cache directory): "upgrade --revert"
 goes back to that build. "hub --check" only checks the options. "upgrade --agent"
 makes an agent become the hub's build in place, with its sessions: the hub
-sends its binary if the agent does not have it.
+sends its binary if the agent does not have it. An agent accepts that only
+with --allow-self-upgrade (the agents in vk microVMs: with the hub's
+--vk-allow-self-upgrade, or with the one of "vk").
 An agent keeps its session logs, and the binaries that the hub sends, in
 --state-dir (default: claude-hub in the user cache directory), and shows
 the logs again, exited, after a restart.
@@ -149,6 +151,7 @@ func runHub(ctx context.Context, args []string) error {
 	fs.Var(&agentAddrs, "agents", "agent listener, unix:PATH or tcp:ADDR (repeatable)")
 	fs.Var(&launches, "launch", "NAME=COMMAND: start an agent that speaks on its stdio (repeatable)")
 	orphan := fs.String("orphan-timeout", "", "the --orphan-timeout of the agents started in vk microVMs (default: the agent's)")
+	vkSelfUpgrade := fs.Bool("vk-allow-self-upgrade", false, "start the agents in vk microVMs with --allow-self-upgrade")
 	upgradeFrom := fs.String("upgrade-from", self, "the binary that `claude-hub upgrade` starts in place of this hub")
 	previous := fs.String("previous", defaultPreviousPath(), "where an upgrade keeps the running binary, for `claude-hub upgrade --revert` ('' for no revert)")
 	fs.DurationVar(&r.probation, "probation", time.Minute, "after a handoff, how long this hub watches the new hub, to take the service back if it ends")
@@ -222,7 +225,7 @@ func runHub(ctx context.Context, args []string) error {
 	}
 
 	r.h = hub.New(hub.Config{Token: r.token, Context: ctx, LaunchedFile: launchedFilePath(), OrphanTimeout: *orphan,
-		UpgradeFrom: *upgradeFrom, PreviousFile: *previous, Args: args})
+		VKAllowSelfUpgrade: *vkSelfUpgrade, UpgradeFrom: *upgradeFrom, PreviousFile: *previous, Args: args})
 	for first := true; ; first = false {
 		back, err := r.serve(ctx, &ls, pred, first, func() { unlock() })
 		ls.closeInherited()
@@ -498,11 +501,12 @@ func runAgent(ctx context.Context, args []string) error {
 	orphan := fs.Duration("orphan-timeout", 0, "exit after this long with no hub connection; 0: never (default: 30m with --hub stdio, else never)")
 	stateDir := fs.String("state-dir", "", "directory of the session logs, of the binaries of an upgrade and, with --hub stdio, of the daemon's socket (default: claude-hub in the user cache directory)")
 	daemon := fs.Bool("daemon", false, "internal: be the daemon of --hub stdio")
+	selfUpgrade := fs.Bool("allow-self-upgrade", false, "let the hub replace this agent's binary in place (claude-hub upgrade --agent); without it, the agent refuses")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cfg := agent.Config{Name: *name, Token: os.Getenv("CLAUDE_HUB_TOKEN"), Claude: strings.Fields(*claude),
-		PluginDir: *pluginDir, OrphanTimeout: *orphan}
+		PluginDir: *pluginDir, OrphanTimeout: *orphan, AllowSelfUpgrade: *selfUpgrade}
 	if cfg.Name == "" {
 		cfg.Name, _ = os.Hostname()
 	}
@@ -628,6 +632,7 @@ func runVK(ctx context.Context, args []string) error {
 	fs.StringVar(&o.User, "user", "", "guest user that runs the agent (default: the one of `vk exec`)")
 	fs.StringVar(&o.Claude, "claude", "", "command that runs claude in the VM (default: claude)")
 	fs.StringVar(&o.OrphanTimeout, "orphan-timeout", "", "the agent exits after this long with no hub (default: the hub's, else 30m)")
+	fs.BoolVar(&o.AllowSelfUpgrade, "allow-self-upgrade", false, "the agent's --allow-self-upgrade (default: the hub's --vk-allow-self-upgrade)")
 	stop := fs.Bool("stop", false, "end the agent of the VM, and its sessions")
 	if err := fs.Parse(args); err != nil {
 		return err

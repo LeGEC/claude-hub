@@ -262,9 +262,10 @@ func TestUpgradeAgentRefusals(t *testing.T) {
 		}
 		return conn
 	}
-	connect("other", wire.Frame{Version: 3, OS: "plan9", Arch: "mips"})
-	connect("old", wire.Frame{Version: 2, OS: runtime.GOOS, Arch: runtime.GOARCH})
-	for len(h.Agents()) < 2 {
+	connect("other", wire.Frame{Version: 3, OS: "plan9", Arch: "mips", Upgradable: true})
+	connect("old", wire.Frame{Version: 2, OS: runtime.GOOS, Arch: runtime.GOARCH, Upgradable: true})
+	connect("locked", wire.Frame{Version: wire.Version, OS: runtime.GOOS, Arch: runtime.GOARCH})
+	for len(h.Agents()) < 3 {
 		runtime.Gosched()
 	}
 	var conflict conflictError
@@ -274,10 +275,16 @@ func TestUpgradeAgentRefusals(t *testing.T) {
 	if _, err := h.UpgradeAgent("old"); !errors.Is(err, errTooOld) {
 		t.Errorf("upgrade of a version 2 agent: %v", err)
 	}
+	if _, err := h.UpgradeAgent("locked"); !errors.As(err, &conflict) || !strings.Contains(err.Error(), "--allow-self-upgrade") {
+		t.Errorf("upgrade of an agent without --allow-self-upgrade: %v", err)
+	}
 	if _, err := h.UpgradeAgent("nobody"); !errors.Is(err, errNotFound) {
 		t.Errorf("upgrade of an unknown agent: %v", err)
 	}
 	for _, a := range h.Agents() {
+		if a.Upgradable != (a.Name != "locked") {
+			t.Errorf("agent info %s: upgradable %v", a.Name, a.Upgradable)
+		}
 		if a.Name == "other" && (a.OS != "plan9" || a.Arch != "mips") {
 			t.Errorf("agent info: %+v", a)
 		}

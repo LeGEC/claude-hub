@@ -45,7 +45,10 @@ Before an upgrade, the hub keeps its own binary (`hub --previous PATH`):
 the GUI, goes back to it.
 
 `claude-hub upgrade --agent NAME` makes an agent become the hub's build,
-in place: the Claude processes and the sessions stay. The hub names its
+in place: the Claude processes and the sessions stay. The agent must run
+with `--allow-self-upgrade` (vk agents: `vk --allow-self-upgrade` or
+`hub --vk-allow-self-upgrade`); without it, it refuses, and the GUI shows
+no Upgrade button for it. The hub names its
 build by hash; an agent that does not have that binary gets it from the
 hub on its connection, wherever it runs.
 An agent of an older build that cannot do that still works with a new

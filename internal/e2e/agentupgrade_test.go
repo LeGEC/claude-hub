@@ -2,6 +2,8 @@ package e2e
 
 import (
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,7 +86,7 @@ func TestAgentUpgradeInPlace(t *testing.T) {
 	old := copyBinary(t, bin, "\nan older build\n")
 	want := hubBuild(t)
 	pidFile := filepath.Join(dir, "claude.pid")
-	agent := e.startAgentBinary(bin, dir, "box", "unix:"+e.sock, "FAKE_CLAUDE_PID="+pidFile)
+	agent := e.startAgentBinary(bin, dir, "box", "unix:"+e.sock, selfUpgrade, "FAKE_CLAUDE_PID="+pidFile)
 	if got := e.agentBuild("box"); got != old || old == build.Short(want) {
 		t.Fatalf("build of the agent: %s, want %s (the hub has %s)", got, old, build.Short(want))
 	}
@@ -144,12 +146,51 @@ func TestAgentUpgradeInPlace(t *testing.T) {
 
 // AC28: an agent whose own path holds the hub's build (a build in place)
 // takes that file: nothing is sent.
+// selfUpgrade is the agent option that allows an upgrade in place.
+var selfUpgrade = []string{"--allow-self-upgrade"}
+
+// An agent without --allow-self-upgrade: the hub reports it, refuses to
+// upgrade it, and the agent keeps its build and its sessions.
+func TestAgentUpgradeNeedsFlag(t *testing.T) {
+	e := newEnv(t)
+	dir, _ := stateDir(t, "box")
+	bin := filepath.Join(dir, "claude-hub")
+	old := copyBinary(t, bin, "\nan older build\n")
+	e.startAgentBinary(bin, dir, "box", "unix:"+e.sock, nil)
+	id := e.startSession("box")
+	s := e.events(id)
+	s.waitFor(`"subtype":"init"`)
+
+	var agents []struct {
+		Name       string
+		Upgradable bool
+	}
+	e.call("GET", "/api/agents", nil, &agents)
+	if len(agents) != 1 || agents[0].Upgradable {
+		t.Fatalf("agents: %+v, want box, not upgradable", agents)
+	}
+	resp := e.request("POST", "/api/agents/box/upgrade", nil)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "--allow-self-upgrade") {
+		t.Fatalf("upgrade: %d %s, want 409 that names --allow-self-upgrade", resp.StatusCode, body)
+	}
+	if got := e.agentBuild("box"); got != old {
+		t.Errorf("build after the refusal: %s, want %s", got, old)
+	}
+	if sent := sentBinaries(dir); len(sent) != 0 {
+		t.Errorf("the hub sent a binary: %v", sent)
+	}
+	e.send(id, "still here")
+	s.waitFor("echo: still here")
+}
+
 func TestAgentUpgradeFromOwnPath(t *testing.T) {
 	e := newEnv(t)
 	dir, _ := stateDir(t, "box")
 	bin := filepath.Join(dir, "claude-hub")
 	copyBinary(t, bin, "\nan older build\n")
-	e.startAgentBinary(bin, dir, "box", "unix:"+e.sock)
+	e.startAgentBinary(bin, dir, "box", "unix:"+e.sock, selfUpgrade)
 	id := e.startSession("box")
 	s := e.events(id)
 	s.waitFor(`"subtype":"init"`)
@@ -181,7 +222,7 @@ func TestDetachedAgentUpgrade(t *testing.T) {
 	want := build.Short(hubBuild(t))
 	script := filepath.Join(dir, "launch.sh")
 	text := fmt.Sprintf("#!/bin/sh\n%s=cli exec %s %s --claude '%s'\n", roleEnv, bin,
-		strings.Join(detachedArgs(dir, "box"), " "), strings.Join(fakeClaudeCmd(), " "))
+		strings.Join(detachedArgs(dir, "box", selfUpgrade...), " "), strings.Join(fakeClaudeCmd(), " "))
 	if err := os.WriteFile(script, []byte(text), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +325,7 @@ func TestMoveSession(t *testing.T) {
 func TestLogsOutliveAgent(t *testing.T) {
 	e := newEnv(t)
 	dir, _ := stateDir(t, "box")
-	agent := e.startAgentBinary(os.Args[0], dir, "box", "unix:"+e.sock)
+	agent := e.startAgentBinary(os.Args[0], dir, "box", "unix:"+e.sock, nil)
 	id := e.startSession("box")
 	s := e.events(id)
 	s.waitFor(`"subtype":"init"`)
@@ -301,7 +342,7 @@ func TestLogsOutliveAgent(t *testing.T) {
 	e.srv.CloseClientConnections()
 	e.srv.Close()
 	e2 := newEnv(t)
-	e2.startAgentBinary(os.Args[0], dir, "box", "unix:"+e2.sock)
+	e2.startAgentBinary(os.Args[0], dir, "box", "unix:"+e2.sock, nil)
 	e2.waitState(id, "exited")
 	s = e2.events(id)
 	if en := s.waitFor(`"subtype":"init"`); en.Seq != 1 {
@@ -326,7 +367,7 @@ func TestLogsOutliveAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(ro, 0o700) })
-	e2.startAgentBinary(os.Args[0], ro, "ro", "unix:"+e2.sock)
+	e2.startAgentBinary(os.Args[0], ro, "ro", "unix:"+e2.sock, nil)
 	id = e2.startSession("ro")
 	s = e2.events(id)
 	e2.send(id, "no files")

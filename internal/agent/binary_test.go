@@ -46,7 +46,8 @@ func hubSide(t *testing.T, cfg Config) *wire.Conn {
 	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
 	conn := wire.NewConn(c, c, c)
 	hello, err := conn.Recv()
-	if err != nil || hello.Type != wire.Hello || hello.OS != runtime.GOOS || hello.Arch != runtime.GOARCH {
+	if err != nil || hello.Type != wire.Hello || hello.OS != runtime.GOOS || hello.Arch != runtime.GOARCH ||
+		hello.Upgradable != cfg.AllowSelfUpgrade {
 		t.Fatalf("hello: %+v, %v", hello, err)
 	}
 	if err := conn.Send(wire.Frame{Type: wire.Welcome}); err != nil {
@@ -55,12 +56,37 @@ func hubSide(t *testing.T, cfg Config) *wire.Conn {
 	return conn
 }
 
+// An agent without --allow-self-upgrade says so in hello, refuses every
+// upgrade, and never asks for a binary.
+func TestUpgradeNeedsFlag(t *testing.T) {
+	bin := t.TempDir()
+	conn := hubSide(t, Config{Name: "a", BinDir: bin}) // checks Upgradable: false in hello
+	sum := strings.Repeat("ab", 32)
+	for _, f := range []wire.Frame{
+		{Type: wire.Upgrade, Build: sum},
+		{Type: wire.Blob, Build: sum, Bytes: []byte("#!/bin/sh\nexit 0\n"), Last: true},
+	} {
+		if err := conn.Send(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f, err := conn.Recv(); err != nil || f.Type != wire.Error || !strings.Contains(f.Error, "--allow-self-upgrade") {
+		t.Fatalf("answer to upgrade: %+v, %v; want an error that names --allow-self-upgrade", f, err)
+	}
+	if f, err := conn.Recv(); err != nil || f.Type != wire.Error || !strings.Contains(f.Error, "not asked for") {
+		t.Fatalf("answer to blob: %+v, %v; want an error", f, err)
+	}
+	if left, _ := os.ReadDir(bin); len(left) != 0 {
+		t.Errorf("files in the binary directory: %v", left)
+	}
+}
+
 // AC28: the agent asks for a binary that it does not have, and refuses
 // one whose hash is wrong, a part that it did not ask for, and a hash
 // that is not one. It keeps nothing of a refused binary, and continues.
 func TestRefusedBinary(t *testing.T) {
 	bin := t.TempDir()
-	conn := hubSide(t, Config{Name: "a", BinDir: bin})
+	conn := hubSide(t, Config{Name: "a", BinDir: bin, AllowSelfUpgrade: true})
 	sum := strings.Repeat("ab", 32)
 	expect := func(typ, sub string) {
 		t.Helper()

@@ -35,6 +35,9 @@ type Config struct {
 	// starts in vk microVMs, unless the request gives one. Empty: the
 	// agent's default.
 	OrphanTimeout string
+	// VKAllowSelfUpgrade starts the agents in vk microVMs with
+	// --allow-self-upgrade, also when the request does not ask for it.
+	VKAllowSelfUpgrade bool
 	// UpgradeFrom is the binary of the next build, and Args the options of
 	// the hub command: an upgrade runs "UpgradeFrom hub Args".
 	UpgradeFrom string
@@ -70,6 +73,7 @@ type agentConn struct {
 	errs       chan string // the agent's answers to an upgrade that it refused
 	os, arch   string      // the platform of the agent, from hello
 	asked      atomic.Bool // the hub asked it to upgrade
+	upgradable bool        // the agent accepts upgrade, from hello
 	sending    atomic.Bool // the hub sends it a binary
 
 	// lists: list request -> where its answer goes. Guarded by Hub.mu.
@@ -249,7 +253,7 @@ func (h *Hub) serveAgent(conn *wire.Conn, name string, launched bool, ready func
 	}
 	a := &agentConn{name: name, host: hello.Host, claude: hello.Claude, conn: conn,
 		version: max(hello.Version, 1), build: hello.Build, launched: launched, errs: make(chan string, 1),
-		os: hello.OS, arch: hello.Arch}
+		os: hello.OS, arch: hello.Arch, upgradable: hello.Upgradable}
 	if launched {
 		h.mu.Lock()
 		_, used := h.agents[name]
@@ -593,6 +597,8 @@ type AgentInfo struct {
 	Launched bool   `json:"launched"` // the hub started it
 	OS       string `json:"os"`       // the platform of the agent, if it sent one
 	Arch     string `json:"arch"`
+	// Upgradable: the agent accepts an upgrade in place (--allow-self-upgrade).
+	Upgradable bool `json:"upgradable"`
 }
 
 // Agents lists the connected agents, sorted by name.
@@ -608,7 +614,7 @@ func (h *Hub) Agents() []AgentInfo {
 			}
 		}
 		out = append(out, AgentInfo{Name: a.name, Host: a.host, Claude: a.claude, Sessions: n,
-			Version: a.version, Build: a.build, Launched: a.launched, OS: a.os, Arch: a.arch})
+			Version: a.version, Build: a.build, Launched: a.launched, OS: a.os, Arch: a.arch, Upgradable: a.upgradable})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out

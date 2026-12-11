@@ -120,7 +120,7 @@ frames are multiplexed by session id.
 
 | Frame `type` | Direction | Fields | Meaning |
 |---|---|---|---|
-| `hello` | agent → hub | `agent`, `token`, `host`, `claude`, `version`, `build`, `os`, `arch` | First frame. `claude`: the agent's default command. `version`: the protocol version of the agent (see below). `build`: a hash of the agent's binary (the first 16 characters of its SHA-256). `os`, `arch`: the platform of the agent. |
+| `hello` | agent → hub | `agent`, `token`, `host`, `claude`, `version`, `build`, `os`, `arch`, `upgradable` | First frame. `upgradable`: the agent accepts `upgrade` (`--allow-self-upgrade`). `claude`: the agent's default command. `version`: the protocol version of the agent (see below). `build`: a hash of the agent's binary (the first 16 characters of its SHA-256). `os`, `arch`: the platform of the agent. |
 | `welcome` | hub → agent | | Token accepted. |
 | `error` | hub → agent | `error` | Connection refused (bad token, name in use). The agent exits. |
 | `session` | agent → hub | `session`, `cwd`, `model`, `permission_mode`, `resume`, `claude`, `resumes` | After `welcome`: announces a session that the agent already has, with the fields of its `start`. |
@@ -159,6 +159,7 @@ that the agent does not know, with an error that names both versions.
 | 2 | `version` and `build` in `hello`; `shutdown`. |
 | 3 | `os` and `arch` in `hello`; `upgrade`, `need`, `blob`, and `error` from the agent. |
 | 4 | `list` and `conversations`. |
+| 5 | `upgradable` in `hello`. |
 
 ### Agent
 
@@ -179,6 +180,9 @@ that the agent does not know, with an error that names both versions.
   connection fails or closes; the sessions continue in the meantime. With
   `stdio`, the hub connects again: see "Detached agent".
 - The logs are in the agent's memory, and in files: see "Log files".
+- `--allow-self-upgrade`: the agent accepts `upgrade` (see "Agent
+  upgrade"). Without it, the agent answers each `upgrade` with an `error`
+  frame, and never asks for a binary.
 - `--orphan-timeout D`: an agent that has had no hub connection for `D`
   kills its sessions and exits. `0` means never. Default: 30 minutes with
   `stdio`, never with `unix:` or `tcp:`.
@@ -263,6 +267,15 @@ hub. The agent does not guess from its file system:
    one, and renames the file to `claude-hub-BUILD` (mode 0755). The other
    frames (input, stop) pass between the parts.
 
+**Opt-in.** An agent accepts an upgrade only with `--allow-self-upgrade`,
+and says so in `hello` (`upgradable`). Else the hub refuses the upgrade
+(409) without a frame to the agent, and the agent refuses an `upgrade` that
+comes anyway. The option survives the upgrade: the new image runs with the
+same arguments. The agents in vk microVMs get it from `vk
+--allow-self-upgrade`, `allow_self_upgrade` of `POST /api/vk`, or the
+hub's `--vk-allow-self-upgrade`; a `--launch` command adds it itself. An
+agent without it takes a new build when it is started again.
+
 So the same mechanism serves an agent on the host, in a sandbox, in a
 microVM or behind `ssh`: it needs only the connection that exists. The
 hub sends its binary only for its own platform: it refuses the upgrade of
@@ -327,6 +340,8 @@ the list, `exited`.
   removed at exit, except after a handoff), so that a command on the host
   finds the running hub: `{url, token, pid, build, binary, args}`, where
   `args` are the options of the hub command.
+- `--vk-allow-self-upgrade` starts every agent in a vk microVM with
+  `--allow-self-upgrade`.
 - `--orphan-timeout D` is passed to the agents that the hub starts in vk
   microVMs.
 - State is in memory: the connected agents, and a copy of each session log.
@@ -467,7 +482,7 @@ same call attaches again after the stream ended, and starts a new daemon
 after a VM restart.
 
 `claude-hub vk [--hub URL] [--name N] [--user U] [--claude C]
-[--orphan-timeout D] VM` sends `POST /api/vk`. `claude-hub vk --stop
+[--orphan-timeout D] [--allow-self-upgrade] VM` sends `POST /api/vk`. `claude-hub vk --stop
 [--name N] VM` sends `DELETE /api/agents/NAME`: the agent kills its sessions
 and exits, and the hub forgets it. Without `--hub`, the URL and token come from the hub file;
 with it, the token comes from `CLAUDE_HUB_TOKEN`.
@@ -662,7 +677,7 @@ be a loopback name or address (protection against DNS rebinding).
 | Method, path | Body | Result |
 |---|---|---|
 | `GET /api/agents` | | `[{name, host, claude, sessions, version, build, os, arch, launched}]` |
-| `POST /api/agents/{name}/upgrade` | | `{build}`: the agent runs the hub's build and is connected again. 409 if its version is below 3 or its platform is not the hub's; 502 with the agent's error. |
+| `POST /api/agents/{name}/upgrade` | | `{build}`: the agent runs the hub's build and is connected again. 409 if its version is below 3, it does not accept upgrades (no `--allow-self-upgrade`), or its platform is not the hub's; 502 with the agent's error. |
 | `DELETE /api/agents/{name}` | | 204: the agent got `shutdown` and is removed from the launched-agents file. 404 if it is neither connected nor in the file; 409 if its version is below 2. |
 | `GET /api/sessions` | | `[{id, agent, cwd, claude, state, claude_session_id, title, model, permission_mode, pending, resumes, resume, resume_error}]`. `resume`: the Claude session id that the session was started with. `resume_error`: Claude's answer when it did not know that conversation (see "History"). |
 | `GET /api/conversations` | | `{conversations, skipped}`: the past conversations of Claude on each agent (see "History"). |
@@ -675,7 +690,7 @@ be a loopback name or address (protection against DNS rebinding).
 | `POST /api/sessions/{id}/stop` | | 204 |
 | `POST /api/sessions/{id}/resume` | | `{id}`: the new session, which continues the ended one (see "Resume"). 409 if the session has not ended, is already continued by a session that runs, has no Claude session id, or if its agent is not connected. |
 | `POST /api/sessions/{id}/move` | `{agent}` | `{id}`: the new session, on that agent, which resumes the Claude session. 409 if the session has no Claude session id yet. |
-| `POST /api/vk` | `{vm, name, user, claude, orphan_timeout}` | `{agent}`, when the agent in the VM is connected |
+| `POST /api/vk` | `{vm, name, user, claude, orphan_timeout, allow_self_upgrade}` | `{agent}`, when the agent in the VM is connected |
 | `GET /api/sessions/{id}/events` | | Server-sent events: the full log, then live entries. Each one is `{seq, src, data, time}`; `time` (Unix milliseconds) is absent if the agent did not give it. |
 | `GET /api/version` | | `{build, version, upgrade_from, upgrade_build, upgrade_available, previous_build, revert_available, os, arch}`: this hub, the file of `--upgrade-from`, and the file of `--previous`. |
 | `POST /api/upgrade` | | 202 `{build}`: the hub of the new build is taking over. 409: no upgrade is available, or one is in progress. 502: the preflight failed, with its output. |
@@ -840,10 +855,14 @@ The side bar has no Upgrade or Stop button: they are in the details (⚙).
 While an agent runs another build than the hub, its group shows "Update
 available" (a click opens the details) and its ⚙ a dot; when some agents
 can be upgraded, the side bar has "Upgrade all agents (N)", which asks for
-one confirmation and upgrades them one after the other. The details are a
+one confirmation and upgrades them one after the other; it leaves out the
+agents without `--allow-self-upgrade`, whose "Update available" reads
+"Older build · restart to update". The details are a
 dialog with the agent's host, platform, build (and the hub's, if it
-differs), protocol version, Claude command and whether the hub launched
-it; Upgrade under them (highlighted when the agent is behind); its running
+differs), protocol version, Claude command, whether it accepts an upgrade
+in place, and whether the hub launched it; Upgrade under them
+(highlighted when the agent is behind), only for an agent that accepts
+it; its running
 sessions (a click opens one); and Stop apart, in red, in a "Danger zone". Upgrade (`POST
 /api/agents/{name}/upgrade`) and Stop (`DELETE /api/agents/{name}`) ask for
 a confirmation first. A button is disabled, with the reason as its
@@ -975,6 +994,11 @@ the stream-json protocol.
 33. When Claude answers a resume with an error before `init`, the session
     has `resume_error` with Claude's answer. An error of a later turn, and
     an error in a session with no `resume`, do not set it.
+34. An agent without `--allow-self-upgrade` reports `upgradable: false`;
+    the hub refuses its upgrade with 409, sends nothing, and the agent
+    keeps its build and its sessions; an `upgrade` frame that reaches it
+    anyway gets an `error`. With the option (also through `vk
+    --allow-self-upgrade`), the upgrade works, and again after it.
 
 ## Open questions
 

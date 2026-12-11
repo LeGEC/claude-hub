@@ -27,12 +27,13 @@ const (
 	// Version 4.
 	List          = "list"          // hub -> agent: list the conversations of Claude's store
 	Conversations = "conversations" // agent -> hub: the answer to list, in Data ([]Conversation), or Error
+	// Version 5: Upgradable in hello.
 )
 
 // Version is the protocol version of this build: see "Versions" in
 // design/SPEC.md. The protocol changes only by addition, and a receiver
 // ignores what it does not know. An agent that sends no version has 1.
-const Version = 4
+const Version = 5
 
 // Sources of a log entry (Frame.Src).
 const (
@@ -47,10 +48,11 @@ type Frame struct {
 	Agent          string          `json:"agent,omitempty"`
 	Token          string          `json:"token,omitempty"`
 	Host           string          `json:"host,omitempty"`
-	Version        int             `json:"version,omitempty"` // hello
-	Build          string          `json:"build,omitempty"`   // hello: short hash of the agent's binary; upgrade, need, blob: the SHA-256 of the new one
-	OS             string          `json:"os,omitempty"`      // hello: the platform of the agent
-	Arch           string          `json:"arch,omitempty"`    // hello
+	Version        int             `json:"version,omitempty"`    // hello
+	Build          string          `json:"build,omitempty"`      // hello: short hash of the agent's binary; upgrade, need, blob: the SHA-256 of the new one
+	OS             string          `json:"os,omitempty"`         // hello: the platform of the agent
+	Arch           string          `json:"arch,omitempty"`       // hello
+	Upgradable     bool            `json:"upgradable,omitempty"` // hello: the agent accepts upgrade (--allow-self-upgrade)
 	Session        string          `json:"session,omitempty"`
 	Seq            int             `json:"seq,omitempty"`
 	Time           int64           `json:"time,omitempty"` // event: when the agent logged it, Unix milliseconds (0: not known)

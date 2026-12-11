@@ -306,3 +306,28 @@
   directory that does not allow execution (the `version` check refuses,
   by the same code as any binary that does not run).
 - Status: done.
+
+## 15. In-place upgrade is opt-in
+
+- Goal: acceptance criterion 34: the hub can replace an agent's binary
+  only when the agent allows it.
+- Done:
+  - `--allow-self-upgrade` (agent), `vk --allow-self-upgrade`,
+    `allow_self_upgrade` of `POST /api/vk`, `hub --vk-allow-self-upgrade`.
+  - Protocol version 5: `upgradable` in `hello`. The agent refuses
+    `upgrade` without the option; the hub refuses (409) before it sends
+    anything; `upgradable` in `GET /api/agents`.
+  - GUI: no Upgrade button for such an agent, the reason in its details,
+    left out of "Upgrade all agents", "Older build · restart to update".
+- Verified:
+  - Unit: `TestUpgradeNeedsFlag` (agent: `upgradable` false in hello,
+    `error` for `upgrade` and `blob`, no file), `TestUpgradeAgentRefusals`
+    (hub: 409 that names the option, `upgradable` in the agent info).
+  - e2e: `TestAgentUpgradeNeedsFlag` (409, same build, nothing sent, the
+    session continues), `TestVK` (the option reaches the agent in the VM;
+    off by default); `TestAgentUpgradeInPlace` upgrades twice, so the
+    option survives the `exec`.
+  - `go vet ./...` and `go test ./...` pass.
+- Not covered: `hub --vk-allow-self-upgrade` by a test (it sets the same
+  field as `vk --allow-self-upgrade`).
+- Status: done.

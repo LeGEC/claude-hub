@@ -195,6 +195,7 @@ const AGENT_ACTIONS = {
     tip: (a) => `Upgrade agent ${a.name} to the hub's build (${hubVersion?.build || "?"}): it restarts in place, its sessions continue`,
     why: (a) => {
       if (a.version < 3) return `Agent ${a.name} is too old to upgrade in place (protocol version ${a.version})`;
+      if (!a.upgradable) return `Agent ${a.name} does not accept upgrades in place: it was not started with --allow-self-upgrade`;
       if (!hubVersion) return "The hub's build is not known yet";
       if (a.os && (a.os !== hubVersion.os || a.arch !== hubVersion.arch))
         return `Agent ${a.name} runs on ${a.os}/${a.arch}: the hub has only its own binary, for ${hubVersion.os}/${hubVersion.arch}`;
@@ -344,9 +345,13 @@ function agentGroup(g) {
     const notice = box.appendChild(el("button", "update-notice"));
     notice.type = "button";
     notice.dataset.focus = `update:${name}`;
-    notice.append(el("i", "fa-solid fa-circle-up"), ` Update available (build ${hubVersion.build}) · sessions continue`);
+    notice.append(el("i", "fa-solid fa-circle-up"), a.upgradable
+      ? ` Update available (build ${hubVersion.build}) · sessions continue`
+      : ` Older build (the hub runs ${hubVersion.build}) · restart to update`);
     notice.querySelector("i").setAttribute("aria-hidden", "true");
-    notice.title = `Agent ${name} runs build ${a.build}: open its details to upgrade it`;
+    notice.title = a.upgradable
+      ? `Agent ${name} runs build ${a.build}: open its details to upgrade it`
+      : `Agent ${name} runs build ${a.build} and does not accept upgrades in place (no --allow-self-upgrade): restart it on the hub's build`;
     notice.onclick = () => openAgentDialog(name);
   }
   const tools = box.appendChild(el("div", "group-tools"));
@@ -430,6 +435,7 @@ function renderAgentDialog() {
     ["Build", !hubVersion ? a.build : a.build === hubVersion.build ? `${a.build} (the hub's build)` : `${a.build} (the hub runs ${hubVersion.build})`],
     ["Protocol", `version ${a.version}`],
     ["Claude command", a.claude || "claude"],
+    ["Upgrade in place", a.upgradable ? "accepted (--allow-self-upgrade)" : "refused: restart the agent on the new binary, or with --allow-self-upgrade"],
     ["Started", a.launched ? "by the hub (--launch, --vk or claude-hub vk)" : "on its machine: it connected to the hub"],
   ];
   $("#agent-details").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", "", k), el("dd", "", v)]));
@@ -443,7 +449,8 @@ function renderAgentDialog() {
     return li;
   }));
   if (mine.length === 0) $("#agent-sessions").append(el("li", "muted", "No running session"));
-  const up = a ? agentActionButton(a, "upgrade", true) : null;
+  // No Upgrade button for an agent that refuses it: the details say why.
+  const up = a && a.upgradable ? agentActionButton(a, "upgrade", true) : null;
   if (up && isOutdated(a) && !up.disabled) up.classList.add("primary");
   $("#agent-upgrade").replaceChildren(...(up ? [up] : []));
   $("#agent-danger").hidden = !a;

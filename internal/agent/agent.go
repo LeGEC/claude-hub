@@ -43,6 +43,9 @@ type Config struct {
 	// BinDir is where the agent keeps the binaries that the hub sends for
 	// an upgrade. Empty, or not writable: a temporary directory.
 	BinDir string
+	// AllowSelfUpgrade lets the hub replace the agent's binary in place
+	// (the upgrade frame). False: the agent refuses it.
+	AllowSelfUpgrade bool
 }
 
 // pluginFS is the Claude Code plugin that each session loads.
@@ -88,6 +91,8 @@ var ErrRefused = errors.New("hub refused the connection")
 var (
 	errShutdown = errors.New("shutdown asked by the hub")
 	errUpgrade  = errors.New("upgrade asked by the hub")
+	// errNoSelfUpgrade answers an upgrade to an agent without --allow-self-upgrade.
+	errNoSelfUpgrade = errors.New("upgrade refused: the agent was not started with --allow-self-upgrade")
 )
 
 // baseArgs puts claude in headless stream-json mode with permission prompts on stdio.
@@ -274,7 +279,7 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 	hash, _ := build.Hash()
 	if err := conn.Send(wire.Frame{Type: wire.Hello, Agent: a.cfg.Name, Token: a.cfg.Token, Host: host,
 		Claude: strings.Join(a.cfg.Claude, " "), Version: wire.Version, Build: hash,
-		OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
+		OS: runtime.GOOS, Arch: runtime.GOARCH, Upgradable: a.cfg.AllowSelfUpgrade}); err != nil {
 		return err
 	}
 	f, err := conn.Recv()
@@ -332,6 +337,10 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 			}
 			a.mu.Unlock()
 		case wire.Upgrade:
+			if !a.cfg.AllowSelfUpgrade {
+				refuse(conn, errNoSelfUpgrade)
+				continue
+			}
 			// The hub names the build. A local file with that hash needs
 			// no transfer; else the hub sends the binary.
 			if !sumRE.MatchString(f.Build) {

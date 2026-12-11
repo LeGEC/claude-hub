@@ -561,15 +561,17 @@ func TestAgentProcessOverUnix(t *testing.T) {
 func (e *env) startAgentProcess(name, hubAddr string) {
 	e.t.Helper()
 	dir, _ := stateDir(e.t, name)
-	e.startAgentBinary(os.Args[0], dir, name, hubAddr)
+	e.startAgentBinary(os.Args[0], dir, name, hubAddr, nil)
 }
 
 // startAgentBinary runs the binary (a copy of the test binary) as an agent
-// with the state directory dir, and returns the process.
-func (e *env) startAgentBinary(bin, dir, name, hubAddr string, extraEnv ...string) *exec.Cmd {
+// with the state directory dir and the options extraArgs, and returns the
+// process.
+func (e *env) startAgentBinary(bin, dir, name, hubAddr string, extraArgs []string, extraEnv ...string) *exec.Cmd {
 	e.t.Helper()
-	cmd := exec.Command(bin, "agent", "--hub", hubAddr, "--name", name, "--state-dir", dir,
-		"--claude", strings.Join(fakeClaudeCmd(), " "))
+	args := append([]string{"agent", "--hub", hubAddr, "--name", name, "--state-dir", dir,
+		"--claude", strings.Join(fakeClaudeCmd(), " ")}, extraArgs...)
+	cmd := exec.Command(bin, args...)
 	cmd.Env = append(append(os.Environ(), roleEnv+"=cli", "CLAUDE_HUB_TOKEN="+e.token), extraEnv...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -635,7 +637,7 @@ func TestVK(t *testing.T) {
 	t.Setenv("CLAUDE_HUB_TOKEN", e.token)
 	claude := strings.Join(fakeClaudeCmd(), " ")
 
-	if code := cli.Main([]string{"vk", "--hub", e.srv.URL, "--user", "dev", "--claude", claude, "myvm"}); code != 0 {
+	if code := cli.Main([]string{"vk", "--hub", e.srv.URL, "--user", "dev", "--claude", claude, "--allow-self-upgrade", "myvm"}); code != 0 {
 		t.Fatalf("claude-hub vk: exit code %d", code)
 	}
 	e.waitAgent("myvm")
@@ -661,6 +663,17 @@ func TestVK(t *testing.T) {
 	e.waitAgent("second")
 	if again, _ := filepath.Glob(filepath.Join(home, ".cache", "claude-hub", "claude-hub-*")); len(again) != 1 {
 		t.Errorf("binaries in the guest after a second agent: %v", again)
+	}
+	// vk --allow-self-upgrade reaches the agent in the VM; the default is off.
+	var agents []struct {
+		Name       string
+		Upgradable bool
+	}
+	e.call("GET", "/api/agents", nil, &agents)
+	for _, a := range agents {
+		if a.Upgradable != (a.Name == "myvm") {
+			t.Errorf("agent %s: upgradable %v", a.Name, a.Upgradable)
+		}
 	}
 
 	// Errors reach the caller: name in use, VM not running, bad VM name.

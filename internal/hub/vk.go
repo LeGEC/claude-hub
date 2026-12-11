@@ -20,6 +20,8 @@ type VKOptions struct {
 	Claude string `json:"claude"` // the agent's --claude (default: claude)
 	// OrphanTimeout is the agent's --orphan-timeout (default: the hub's, else the agent's).
 	OrphanTimeout string `json:"orphan_timeout,omitempty"`
+	// AllowSelfUpgrade is the agent's --allow-self-upgrade (also on with the hub's VKAllowSelfUpgrade).
+	AllowSelfUpgrade bool `json:"allow_self_upgrade,omitempty"`
 }
 
 // vkInstallScript runs in the guest with the binary on stdin and its hash as $1.
@@ -60,6 +62,7 @@ func (h *Hub) AddVK(o VKOptions) (string, error) {
 	if o.OrphanTimeout == "" {
 		o.OrphanTimeout = h.cfg.OrphanTimeout
 	}
+	o.AllowSelfUpgrade = o.AllowSelfUpgrade || h.cfg.VKAllowSelfUpgrade
 	if o.OrphanTimeout != "" {
 		if _, err := time.ParseDuration(o.OrphanTimeout); err != nil {
 			return "", fmt.Errorf("%w: orphan timeout: %v", errInvalid, err)
@@ -84,6 +87,9 @@ func (h *Hub) AddVK(o VKOptions) (string, error) {
 	}
 	if o.OrphanTimeout != "" {
 		argv = append(argv, "--orphan-timeout", o.OrphanTimeout)
+	}
+	if o.AllowSelfUpgrade {
+		argv = append(argv, "--allow-self-upgrade")
 	}
 	ctx, cancel := context.WithCancel(h.cfg.Context)
 	ready, done := make(chan struct{}), make(chan error, 1)
