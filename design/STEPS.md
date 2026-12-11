@@ -364,3 +364,38 @@
   `go test -race -count=3 ./internal/agent` pass.
 - Not covered: a real bwrap (nested bwrap fails in the dev VM).
 - Status: done.
+
+## 18. Identities (planned)
+
+- Goal: each side has an Ed25519 key, and a list of the peers it trusts.
+- Plan: `internal/identity`: key generated at the first start (hub:
+  `$XDG_CONFIG_HOME/claude-hub/`, agent: `--state-dir`, mode 0600);
+  fingerprint `SHA256:…`; `known_agents.json` (name → key) on the hub,
+  `known_hubs.json` on the agent.
+
+## 19. Authenticated handshake (planned)
+
+- Goal: each side proves its key; an agent name belongs to its key.
+- Plan: `hello` and `welcome` carry the key and a nonce, the hub signs
+  the transcript in `welcome`, the agent in a new `proof` frame. A known
+  name with another key is refused and does not replace the connected
+  agent. No compatibility: the frames are mandatory.
+
+## 20. TLS transports (planned)
+
+- Goal: an agent link across a network that is private and pinned.
+- Plan: `--agents tls:ADDR` and `tls+unix:PATH` on the hub, `--hub
+  tls:HOST:PORT` and `tls+unix:PATH` on the agent: TLS 1.3, both sides
+  with a self-signed certificate of their key, checked against the trust
+  list (no CA). `tcp:` stays in clear text, with a warning.
+
+## 21. Pairing (planned)
+
+- Goal: an unknown peer is trusted only after a validation on both sides.
+- Plan: an agent that does not know its hub starts the pairing by itself
+  (so every agent pairs at its first start on this build). Both sides show
+  a 6-digit code derived from both keys and the session; the GUI lists the
+  request (approve, reject; revoke later); the agent asks on its terminal,
+  or takes `--hub-key SHA256:…` when it has none. Agents that the hub
+  starts (`--launch`, `--vk`) pair with no question. The token then only
+  allows a pairing request.
