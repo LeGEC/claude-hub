@@ -773,7 +773,9 @@ Enter); Alt+Up/Down shows the previous or next session of the side bar;
 when no dialog is open, also from the text box. Escape keeps its browser
 meaning (it closes a dialog, the drawer, or the reason of a denial): it
 does not interrupt. Shift+Escape is not usable: Chrome and Firefox keep it
-for their task manager. The session rows take
+for their task manager. Only these exact keys are taken: the same key with
+another modifier (Ctrl+Shift+K, the console of Firefox) goes on to the
+browser, and so does a shortcut with nothing to do. The session rows take
 the focus (Tab), and Enter or Space shows one. The side bar lists these
 shortcuts at its bottom.
 

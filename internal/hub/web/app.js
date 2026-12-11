@@ -70,7 +70,7 @@ function ask(o) {
 }
 // Enter in the text sends it; Shift+Enter is a new line.
 $("#ask-input").onkeydown = (ev) => {
-  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+  if (isShortcut(ev, "Enter")) {
     ev.preventDefault();
     $("#ask-dialog").close("ok");
   }
@@ -542,7 +542,7 @@ function sessionItem(s) {
   li.tabIndex = 0;
   li.setAttribute("role", "button");
   li.onkeydown = (ev) => {
-    if ((ev.key === "Enter" || ev.key === " ") && ev.target === li) {
+    if ((isShortcut(ev, "Enter") || isShortcut(ev, " ")) && ev.target === li) {
       ev.preventDefault();
       select(s.id);
     }
@@ -1318,8 +1318,8 @@ function denyRequest(card, requestId, question, label) {
   send.onclick = () => answerRequest(requestId, { allow: false, message: text.value.trim() });
   cancel.onclick = close;
   text.onkeydown = (ev) => {
-    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send.click(); }
-    if (ev.key === "Escape") { ev.stopPropagation(); close(); }
+    if (isShortcut(ev, "Enter")) { ev.preventDefault(); send.click(); }
+    if (isShortcut(ev, "Escape")) { ev.stopPropagation(); close(); } // closes this form only, not the page's Escape
   };
   buttons.hidden = true;
   buttons.after(box);
@@ -1519,7 +1519,7 @@ $("#composer").onsubmit = async (ev) => {
 };
 
 $("#composer textarea").onkeydown = (ev) => {
-  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+  if (isShortcut(ev, "Enter")) {
     ev.preventDefault();
     $("#composer").requestSubmit();
   }
@@ -1794,46 +1794,44 @@ narrow.addEventListener("change", () => setDrawer(false));
 const isEditable = (t) => t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 const anyDialogOpen = () => [...document.querySelectorAll("dialog")].some((d) => d.open);
 
+// Whether a key event is exactly a shortcut: the key with these modifiers
+// and no other, so that Ctrl+Shift+K (the console of Firefox) is not Ctrl+K.
+// mod is Ctrl, or ⌘ on a Mac. shift: null for either (the key needs Shift
+// on some layouts). The handlers stop only the shortcuts that they act on:
+// any other key goes on to the browser.
+function isShortcut(ev, key, { mod = false, shift = false, alt = false } = {}) {
+  if (ev.isComposing) return false;
+  const k = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
+  return k === key && (ev.ctrlKey || ev.metaKey) === mod && !(ev.ctrlKey && ev.metaKey) &&
+    (shift === null || ev.shiftKey === shift) && ev.altKey === alt;
+}
+
 document.addEventListener("keydown", (ev) => {
-  if (ev.isComposing) return;
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "k") {
+  if (anyDialogOpen()) return; // the dialogs have their own keys
+  if (isShortcut(ev, "k", { mod: true })) {
     ev.preventDefault();
-    if (!anyDialogOpen()) openSwitcher();
-    return;
-  }
-  if (anyDialogOpen()) return;
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "b") {
+    openSwitcher();
+  } else if (isShortcut(ev, "b", { mod: true })) {
     ev.preventDefault();
     toggleSide();
-    return;
-  }
-  if (ev.key === "Escape" && document.body.classList.contains("drawer")) {
+  } else if (isShortcut(ev, "Escape") && document.body.classList.contains("drawer")) {
     ev.preventDefault();
     setDrawer(false);
-    return;
-  }
-  if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
-    ev.preventDefault();
+  } else if (isShortcut(ev, "ArrowUp", { alt: true }) || isShortcut(ev, "ArrowDown", { alt: true })) {
     const order = sideBarOrder();
     if (!order.length) return;
+    ev.preventDefault();
     const i = order.indexOf(current);
     const next = i < 0 ? 0 : Math.min(order.length - 1, Math.max(0, i + (ev.key === "ArrowUp" ? -1 : 1)));
     if (order[next] !== current) select(order[next]);
-    return;
-  }
-  if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isEditable(ev.target)) {
-    const box = $("#composer textarea");
-    if (!box.disabled) {
-      ev.preventDefault();
-      box.focus();
-    }
-    return;
-  }
-  // Not Escape: in a browser it leaves what has the focus. Not Shift+Escape:
-  // Chrome and Firefox keep it for their task manager.
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key === ".") {
+  } else if (isShortcut(ev, "/", { shift: null }) && !isEditable(ev.target) && !$("#composer textarea").disabled) {
     ev.preventDefault();
-    if (!$("#interrupt").disabled) $("#interrupt").click();
+    $("#composer textarea").focus();
+  } else if (isShortcut(ev, ".", { mod: true }) && !$("#interrupt").disabled) {
+    // Not Escape: in a browser it leaves what has the focus. Not Shift+Escape:
+    // Chrome and Firefox keep it for their task manager.
+    ev.preventDefault();
+    $("#interrupt").click();
   }
 });
 
@@ -1875,13 +1873,13 @@ $("#switch-filter").oninput = () => {
   renderSwitcher();
 };
 $("#switch-filter").onkeydown = (ev) => {
-  if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+  if (isShortcut(ev, "ArrowDown") || isShortcut(ev, "ArrowUp")) {
     ev.preventDefault();
     const n = switchChoices.length;
     if (n) switchIndex = (switchIndex + (ev.key === "ArrowDown" ? 1 : n - 1)) % n;
     $("#switch-list").querySelectorAll("li").forEach((li, i) => li.classList.toggle("active", i === switchIndex));
     $("#switch-list .active")?.scrollIntoView({ block: "nearest" });
-  } else if (ev.key === "Enter") {
+  } else if (isShortcut(ev, "Enter")) {
     ev.preventDefault();
     chooseSwitch(switchIndex);
   }
