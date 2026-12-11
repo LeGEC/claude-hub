@@ -36,6 +36,11 @@ type savedSession struct {
 	Stdin   int          `json:"stdin"`         // descriptors of its pipes, or -1
 	Stdout  int          `json:"stdout"`
 	Partial []byte       `json:"partial,omitempty"` // an incomplete line of its stdout
+	// The exit of PID, if it was already reaped (claude runs on in a process
+	// that PID started, such as a bwrap sandbox).
+	Reaped   bool   `json:"reaped,omitempty"`
+	ExitCode int    `json:"exit_code,omitempty"`
+	ExitMsg  string `json:"exit_msg,omitempty"`
 }
 
 type savedEntry struct {
@@ -98,6 +103,11 @@ func (a *Agent) reexec(ln net.Listener) error {
 		}
 		if !s.exited && s.proc != nil && err == nil {
 			ss.PID, ss.Partial = s.proc.Pid, s.partial
+			select {
+			case <-s.waited:
+				ss.Reaped, ss.ExitCode, ss.ExitMsg = true, s.exitCode, s.exitMsg
+			default:
+			}
 			if ss.Stdin, err = dup(s.stdin); err == nil {
 				ss.Stdout, err = dup(s.stdout)
 			}
@@ -217,6 +227,12 @@ func Restore(cfg Config, file string) (*Agent, net.Listener, error) {
 		if s.proc, err = os.FindProcess(ss.PID); err != nil || s.stdin == nil || s.stdout == nil {
 			a.exitLocked(ss.ID, s, -1, "claude was lost in the upgrade of the agent")
 			continue
+		}
+		if ss.Reaped {
+			s.waited, s.exitCode, s.exitMsg = make(chan struct{}), ss.ExitCode, ss.ExitMsg
+			close(s.waited)
+		} else {
+			s.reap()
 		}
 		live++
 		a.wg.Add(1)

@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"claude-hub/internal/build"
@@ -115,7 +116,16 @@ type session struct {
 	stdout  *os.File    // the next process image at an upgrade in place
 	partial []byte      // an incomplete line of stdout, read before an upgrade
 	exited  bool
-	file    *os.File // the log file, or nil
+	// The exit of proc, reaped as soon as it happens: a wrapper (such as a
+	// bwrap sandbox) can exit before the claude that it started, which
+	// keeps stdout open. code and msg are set before waited is closed.
+	waited   chan struct{}
+	exitCode int
+	exitMsg  string
+	// killed: kill ran. Its output then gets killGrace to end, else the
+	// relay stops reading (cut): a process that left the group holds it.
+	killed bool
+	file   *os.File // the log file, or nil
 }
 
 // Agent holds the sessions. They survive across hub connections.
@@ -332,8 +342,8 @@ func (a *Agent) Serve(ctx context.Context, conn *wire.Conn) error {
 			a.input(f.Session, f.Data)
 		case wire.Stop:
 			a.mu.Lock()
-			if s := a.sessions[f.Session]; s != nil && s.proc != nil {
-				_ = s.proc.Kill()
+			if s := a.sessions[f.Session]; s != nil {
+				s.kill()
 			}
 			a.mu.Unlock()
 		case wire.Upgrade:
@@ -399,9 +409,7 @@ func (a *Agent) upgradeWith(conn *wire.Conn, path string) bool {
 func (a *Agent) Close() {
 	a.mu.Lock()
 	for _, s := range a.sessions {
-		if s.proc != nil {
-			_ = s.proc.Kill()
-		}
+		s.kill() // the relays end within killGrace, whatever holds the output
 	}
 	tmp, bin := a.tmpPlugin, a.binTmp
 	a.tmpPlugin, a.binTmp = "", ""
@@ -468,6 +476,9 @@ func (a *Agent) start(f wire.Frame) {
 	cmd := exec.Command(claude[0], args...)
 	cmd.Dir = f.Cwd
 	cmd.Stderr = os.Stderr
+	// A process group of its own: a stop kills claude even when a wrapper
+	// started it and exited (see kill).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Pipes of our own, not the ones of exec.Cmd: their descriptors pass to
 	// the next process image at an upgrade in place.
 	inR, inW, err := os.Pipe()
@@ -490,8 +501,50 @@ func (a *Agent) start(f wire.Frame) {
 		return
 	}
 	s.proc, s.stdin, s.stdout = cmd.Process, inW, outR
+	s.reap()
 	a.wg.Add(1)
 	go a.relay(f.Session, s)
+}
+
+// killGrace is how long the output of a killed claude has to end before
+// the agent stops reading it. A var for the tests.
+var killGrace = 2 * time.Second
+
+// reap waits for proc in the background, so that it does not stay a zombie
+// while the session runs on (its stdout open in a process that it started).
+func (s *session) reap() {
+	s.waited = make(chan struct{})
+	go func() {
+		st, err := s.proc.Wait()
+		s.exitCode, s.exitMsg = -1, ""
+		if st != nil {
+			s.exitCode = st.ExitCode()
+			if !st.Success() {
+				s.exitMsg = st.String()
+			}
+		} else if err != nil {
+			s.exitMsg = err.Error()
+		}
+		close(s.waited)
+	}()
+}
+
+// kill kills claude: its process group, which holds the processes that a
+// wrapper started (a bwrap sandbox forks claude, then can exit first), and
+// proc itself, in case it left the group.
+func (s *session) kill() {
+	if s.proc == nil || s.exited {
+		return
+	}
+	if !s.killed {
+		s.killed = true
+		out := s.stdout
+		time.AfterFunc(killGrace, func() { _ = out.SetReadDeadline(time.Now()) })
+	}
+	// The group id stays reserved while the group has a process, even with
+	// proc reaped; once all are gone, stdout ends and the session exits.
+	_ = syscall.Kill(-s.proc.Pid, syscall.SIGKILL)
+	_ = s.proc.Kill()
 }
 
 // input logs one stream-json line, then writes it to claude's stdin.
@@ -534,6 +587,7 @@ func (a *Agent) relay(id string, s *session) {
 	chunk := make([]byte, 64<<10)
 	scanned := 0 // buf[:scanned] holds no newline
 	tooLong := false
+	cut := false // see session.killed
 	for !tooLong {
 		n, err := s.stdout.Read(chunk)
 		buf = append(buf, chunk[:n]...)
@@ -555,6 +609,7 @@ func (a *Agent) relay(id string, s *session) {
 			if parked {
 				s.partial = buf
 			}
+			cut = !parked && s.killed && errors.Is(err, os.ErrDeadlineExceeded)
 			a.mu.Unlock()
 			if parked {
 				return
@@ -563,22 +618,20 @@ func (a *Agent) relay(id string, s *session) {
 		}
 	}
 	if tooLong {
-		_ = s.proc.Kill()
+		a.mu.Lock()
+		s.kill()
+		a.mu.Unlock()
 	} else {
 		a.line(id, s, buf) // a last line with no newline
 	}
-	st, err := s.proc.Wait()
-	code, msg := -1, ""
-	if st != nil {
-		code = st.ExitCode()
-		if !st.Success() {
-			msg = st.String()
-		}
-	} else if err != nil {
-		msg = err.Error()
+	<-s.waited
+	msg := s.exitMsg
+	if cut {
+		msg = strings.TrimPrefix(msg+"; ", "; ") + "killed, but its output stayed open: a process that it started, outside its process group, may still run"
+		log.Printf("session %s: %s", id, msg)
 	}
 	a.mu.Lock()
-	a.exitLocked(id, s, code, msg)
+	a.exitLocked(id, s, s.exitCode, msg)
 	_, _ = s.stdin.Close(), s.stdout.Close()
 	a.mu.Unlock()
 }

@@ -344,3 +344,23 @@
   upgrade` exits 1, same hub and build); `TestUpgrade` and
   `TestUpgradePreflight` run with the option.
 - Status: done.
+
+## 17. A stop ends the session, whatever holds Claude's output
+
+- Goal: acceptance criterion 36. Found on a vk agent: after a bwrap
+  wrapper exited, a stop and then a `shutdown` left the daemon alive,
+  with the wrapper a zombie: the relay waited for the end of a stdout
+  that a sandboxed process held open, and `Close` waited for the relay.
+- Done:
+  - Claude in a process group of its own, killed as a group; the process
+    reaped as soon as it exits; the reap state in the upgrade state file.
+  - After a kill, the output has `killGrace` (2 s) to end; then a read
+    deadline ends the relay, and the exit entry says that the output
+    stayed open. `Close` (the shutdown) kills through the same path.
+- Verified: unit `TestWrapperExitsFirst` (the wrapper is reaped, the
+  session goes on, a stop ends it), `TestKillWithEscapedProcess` (a
+  `setsid` child holds stdout: `Close` returns, the exit entry says why;
+  without the deadline it hangs, checked by hand). `go test ./...` and
+  `go test -race -count=3 ./internal/agent` pass.
+- Not covered: a real bwrap (nested bwrap fails in the dev VM).
+- Status: done.

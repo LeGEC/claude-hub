@@ -170,7 +170,14 @@ that the agent does not know, with an error that names both versions.
 - For each `start`, it runs
   `CMD -p --input-format stream-json --output-format stream-json --verbose
   --permission-prompt-tool stdio [--model M] [--permission-mode P]
-  [--resume S]` in `cwd`.
+  [--resume S]` in `cwd`, in a process group of its own. The agent reaps
+  that process as soon as it exits, and the session ends when Claude's
+  stdout closes: a wrapper (bwrap) can exit before the Claude that it
+  started. A stop kills the whole process group, so it reaches that Claude.
+  A process that left the group (`setsid`, bwrap `--new-session`) survives
+  and can keep stdout open: 2 s after the kill, the agent stops reading
+  it, and the session ends anyway, with an exit entry that says so. So a
+  stop always ends the session, and a `shutdown` always ends the agent.
 - It also passes `--plugin-dir DIR`: the agent writes its embedded Claude
   Code plugin (`claude-hub`, with the `render-html` skill) to `DIR`, by
   default a temporary directory. `--plugin-dir` of the agent sets `DIR`, for
@@ -1010,6 +1017,9 @@ the stream-json protocol.
     refuses `POST /api/upgrade` and `POST /api/revert` with 409 (and
     `claude-hub upgrade` exits with 1), and continues to serve with its
     build. With the option, the upgrade and the revert work.
+36. A stop, and a shutdown, end a session whose Claude started a process
+    outside its process group that keeps stdout open: within 2 s, with an
+    exit entry that says so; the agent of a shutdown exits.
 
 ## Open questions
 
