@@ -33,7 +33,8 @@ func startHub(t *testing.T, dir, token string, args ...string) *hubProc {
 	// A short probation: the hub that hands over exits soon. A test can
 	// give another one, the last option wins.
 	p.cmd = exec.Command(os.Args[0], append([]string{"hub", "--probation", "200ms"}, args...)...)
-	p.cmd.Env = append(os.Environ(), roleEnv+"=cli", "XDG_RUNTIME_DIR="+dir, "CLAUDE_HUB_TOKEN="+token)
+	// XDG_CONFIG_HOME: the certificate that the hub generates is the test's.
+	p.cmd.Env = append(os.Environ(), roleEnv+"=cli", "XDG_RUNTIME_DIR="+dir, "XDG_CONFIG_HOME="+dir, "CLAUDE_HUB_TOKEN="+token)
 	stderr, err := p.cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)

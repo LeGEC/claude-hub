@@ -386,7 +386,33 @@
 - Not covered: options of `agent` in the file (only its token).
 - Status: done.
 
-## 19. Identities (planned)
+## 19. TLS listeners and the hub's log
+
+- Goal: acceptance criterion 38: the GUI over HTTPS, the agents over
+  `tls:` and `tls+unix:`, with a certificate that the hub generates when
+  it has none; `--log`.
+- Done: `internal/cli/tls.go`: `hubCert` (the files of `--tls-cert` and
+  `--tls-key`, else `hub.crt` and `hub.key` of
+  `$XDG_CONFIG_HOME/claude-hub`, generated under a lock), `clientTLS`
+  (pinned certificate, or a CA and the host name; only pinned over a unix
+  socket). Hub: `--https`, `--http ''`, TLS on the agent listeners (the
+  raw sockets pass in a handoff), the `cert` of the hub file, no Host
+  check and a `Secure` cookie over TLS. Agent: `--hub tls:`, `tls+unix:`,
+  `--hub-cert`. `--log FILE|stdout|stderr`, also in the configuration file.
+- Verified: unit `TestHubCertGenerated` (names, mode, reuse, expiry, bad
+  files kept), `TestHubCertFiles`, `TestClientTLSPinned`,
+  `TestClientTLSCA`, `TestCallHTTPS`, `TestSetLog`, `TestHubTLSOptions`;
+  e2e `TestHubTLS` (an HTTPS-only hub, sessions over `tls:` with
+  `--hub-cert` and over `tls+unix:` with the default file, `vk --stop`
+  through the hub file, the log file), `TestHTTPSAuth`. By hand: a
+  handoff between two hubs with HTTPS and both TLS listeners (inherited,
+  same certificate, the agent connects again), `curl --cacert hub.crt`.
+- Not covered: a browser (it warns about a self-signed certificate until
+  the user accepts it, or trusts `hub.crt`); an e2e agent that trusts
+  another certificate (unit tests cover the refusal).
+- Status: done.
+
+## 20. Identities (planned)
 
 - Goal: each side has an Ed25519 key, and a list of the peers it trusts.
 - Plan: `internal/identity`: key generated at the first start (hub:
@@ -394,7 +420,7 @@
   fingerprint `SHA256:…`; `known_agents.json` (name → key) on the hub,
   `known_hubs.json` on the agent.
 
-## 20. Authenticated handshake (planned)
+## 21. Authenticated handshake (planned)
 
 - Goal: each side proves its key; an agent name belongs to its key.
 - Plan: `hello` and `welcome` carry the key and a nonce, the hub signs
@@ -402,15 +428,15 @@
   name with another key is refused and does not replace the connected
   agent. No compatibility: the frames are mandatory.
 
-## 21. TLS transports (planned)
+## 22. Mutual TLS (planned)
 
-- Goal: an agent link across a network that is private and pinned.
-- Plan: `--agents tls:ADDR` and `tls+unix:PATH` on the hub, `--hub
-  tls:HOST:PORT` and `tls+unix:PATH` on the agent: TLS 1.3, both sides
-  with a self-signed certificate of their key, checked against the trust
-  list (no CA). `tcp:` stays in clear text, with a warning.
+- Goal: the agents prove their identity in TLS too (step 19 did the
+  hub's side).
+- Plan: the agent presents a self-signed certificate of its key; the hub
+  checks it against the trust list (no CA). `tcp:` stays in clear text,
+  with a warning.
 
-## 22. Pairing (planned)
+## 23. Pairing (planned)
 
 - Goal: an unknown peer is trusted only after a validation on both sides.
 - Plan: an agent that does not know its hub starts the pairing by itself

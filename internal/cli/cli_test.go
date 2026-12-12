@@ -2,18 +2,25 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 )
 
 func TestSplitAddr(t *testing.T) {
-	for in, ok := range map[string]bool{
-		"unix:/tmp/a.sock": true, "tcp:127.0.0.1:9": true,
-		"udp:x": false, "unix:": false, "/tmp/a.sock": false, "": false,
+	for in, want := range map[string]string{
+		"unix:/tmp/a.sock": "unix /tmp/a.sock false", "tcp:127.0.0.1:9": "tcp 127.0.0.1:9 false",
+		"tls:h:9": "tcp h:9 true", "tls+unix:/tmp/a.sock": "unix /tmp/a.sock true",
+		"udp:x": "", "unix:": "", "tls:": "", "tls+tcp:h:9": "", "/tmp/a.sock": "", "": "",
 	} {
-		if _, _, err := splitAddr(in); (err == nil) != ok {
-			t.Errorf("splitAddr(%q) error = %v", in, err)
+		network, addr, useTLS, err := splitAddr(in)
+		got := ""
+		if err == nil {
+			got = fmt.Sprint(network, " ", addr, " ", useTLS)
+		}
+		if got != want {
+			t.Errorf("splitAddr(%q) = %q (%v), want %q", in, got, err, want)
 		}
 	}
 }

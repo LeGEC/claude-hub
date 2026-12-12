@@ -90,9 +90,32 @@ again. `claude-hub vk --stop VM` ends one; it also ends by itself after
 |---|---|
 | On the host | `claude-hub agent --hub unix:$XDG_RUNTIME_DIR/claude-hub.sock --name host` |
 | In bwrap | The same, with `--claude /path/to/sandbox-wrapper` (for the wab repo: `--claude ./claude.sh`). Only Claude is sandboxed. |
-| In a microVM, VM can reach the host | Hub: add `--agents tcp:BRIDGE_IP:8766`. In the VM: `claude-hub agent --hub tcp:BRIDGE_IP:8766 --name vm`. The token crosses this link in clear text: bind to a host-only address. |
+| In a microVM, VM can reach the host | Hub: add `--agents tcp:BRIDGE_IP:8766`. In the VM: `claude-hub agent --hub tcp:BRIDGE_IP:8766 --name vm`. The token crosses this link in clear text: bind to a host-only address, or use TLS (next row). |
+| On another machine | Hub: add `--agents tls:0.0.0.0:8766`. Copy `~/.config/claude-hub/hub.crt` of the hub's machine to it, then: `claude-hub agent --hub tls:HUB_HOST:8766 --hub-cert hub.crt --name other`. |
 | In a vk microVM | Hub: add `--vk VM`. Or, while the hub runs: `claude-hub vk VM`. See below. |
 | In another microVM, host can run commands in it | Hub: `--launch 'vm=ssh myvm /path/claude-hub agent --hub stdio'`. No network path from the VM to the host is necessary. |
+
+### TLS
+
+`--https ADDR` serves the GUI over HTTPS (`--http ''` turns plain HTTP
+off), and the agent listeners `tls:ADDR` and `tls+unix:PATH` take agents in
+TLS. The certificate is the one of `--tls-cert FILE --tls-key FILE`, else
+a self-signed one that the hub generates once in `~/.config/claude-hub/`
+(`hub.crt`, `hub.key`) and uses again. An agent accepts the hub when its
+certificate is the one of `--hub-cert FILE` (default: that `hub.crt`, so an
+agent of the same user on the same machine needs nothing), or when a CA of
+that file or of the system signed it for the host name. A browser warns
+about a self-signed certificate until you accept it or trust `hub.crt`.
+
+`--log FILE` (or `stdout`, `stderr`, the default) sends the hub's log
+elsewhere; it can be in the configuration file too:
+
+```toml
+[hub]
+https = "0.0.0.0:8443"
+agents = ["tls:0.0.0.0:8766"]
+log = "/var/log/claude-hub.log"
+```
 
 ### vk microVMs
 

@@ -176,6 +176,9 @@ type env struct {
 	sock  string
 	ln    net.Listener
 	base  string // the hub URL, when the hub is not e.srv
+	// client makes the requests (default: http.DefaultClient): an HTTPS
+	// client that trusts the hub.
+	client *http.Client
 }
 
 func newEnv(t *testing.T) *env {
@@ -257,7 +260,11 @@ func (e *env) request(method, path string, body any) *http.Response {
 	}
 	req, _ := http.NewRequest(method, base+path, r)
 	req.Header.Set("Authorization", "Bearer "+e.token)
-	resp, err := http.DefaultClient.Do(req)
+	client := e.client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		e.t.Fatal(err)
 	}

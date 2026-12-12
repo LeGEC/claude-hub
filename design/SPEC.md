@@ -116,7 +116,7 @@ of the start frame (empty when the user left Claude's defaults).
 ### Wire protocol (agent ⇄ hub)
 
 Newline-delimited JSON frames over any byte stream. One connection per agent;
-frames are multiplexed by session id.
+frames are multiplexed by session id. The stream can be in TLS: see "TLS".
 
 | Frame `type` | Direction | Fields | Meaning |
 |---|---|---|---|
@@ -163,8 +163,10 @@ that the agent does not know, with an error that names both versions.
 
 ### Agent
 
-- `--hub unix:PATH | tcp:HOST:PORT | stdio`, `--name`, token from
-  `CLAUDE_HUB_TOKEN`.
+- `--hub unix:PATH | tcp:HOST:PORT | tls:HOST:PORT | tls+unix:PATH |
+  stdio`, `--name`, token from `CLAUDE_HUB_TOKEN`, else from the
+  configuration file. `--hub-cert FILE`: the certificates that it trusts
+  for `tls:` and `tls+unix:` (see "TLS").
 - `--claude CMD` (default `claude`): the command that runs Claude, split on
   spaces. It can be a sandbox wrapper.
 - For each `start`, it runs
@@ -183,7 +185,7 @@ that the agent does not know, with an error that names both versions.
   default a temporary directory. `--plugin-dir` of the agent sets `DIR`, for
   a sandbox wrapper that does not show `/tmp` to Claude.
 - Claude's stderr goes to the agent's stderr.
-- With `unix:` or `tcp:`, the agent connects again (with a delay) when the
+- With `unix:`, `tcp:`, `tls:` or `tls+unix:`, the agent connects again (with a delay) when the
   connection fails or closes; the sessions continue in the meantime. With
   `stdio`, the hub connects again: see "Detached agent".
 - The logs are in the agent's memory, and in files: see "Log files".
@@ -337,10 +339,17 @@ the list, `exited`.
 
 ### Hub
 
-- Agent listeners: `--agents unix:PATH` and/or `--agents tcp:ADDR`
-  (repeatable). `--launch NAME=COMMAND` (repeatable) starts an agent with the
+- Agent listeners: `--agents unix:PATH`, `tcp:ADDR`, `tls:ADDR`,
+  `tls+unix:PATH` (repeatable; see "TLS"). `--launch NAME=COMMAND` (repeatable) starts an agent with the
   wire protocol on its stdin/stdout.
 - `--vk VM` (repeatable) starts an agent inside a vk microVM.
+- `--https ADDR` serves the GUI and the API over HTTPS too (see "TLS");
+  `--http ''` turns plain HTTP off. One of them is needed. The hub file
+  has the URL of plain HTTP when there is one, else the HTTPS one and the
+  certificate file (`cert`), which the commands of the host trust.
+- `--log FILE | stdout | stderr` (default `stderr`): where the hub logs; a
+  file is appended to (mode 0600). The "GUI at" lines also go to stderr,
+  whatever `--log` is: scripts wait for them.
 - `--http ADDR` (default `127.0.0.1:8765`), token from `CLAUDE_HUB_TOKEN`,
   else from the configuration file, else from the hub file, else generated at startup. The hub prints the GUI URL with the token, and
   writes the **hub file**, `$XDG_RUNTIME_DIR/claude-hub.json` (mode 0600;
@@ -401,6 +410,31 @@ probation = "1m"
   with `hub --check`.
 - A hub that upgrades itself starts the new build with the same options,
   so the new hub reads the file again.
+
+### TLS
+
+- The hub's TLS listeners (`--https`, `--agents tls:ADDR`, `--agents
+  tls+unix:PATH`) use the certificate and key of `--tls-cert FILE
+  --tls-key FILE`. Without them, the hub uses `hub.crt` and `hub.key` of
+  `$XDG_CONFIG_HOME/claude-hub` (default `~/.config/claude-hub`), and
+  generates them when they do not exist or the certificate expired: ECDSA
+  P-256, self-signed, valid 10 years, for `localhost`, the host name, the
+  loopback addresses and the hosts of the TLS listeners; key mode 0600.
+  A lock (`hub.lock`) makes two hubs that start together generate one.
+  Files that do not load are an error, not replaced. The hub logs the
+  file and the SHA-256 of the certificate.
+- HTTPS: TLS 1.2 or later (browsers), HTTP/2. Agents: TLS 1.3.
+- An agent (`--hub tls:HOST:PORT | tls+unix:PATH`), and a command of the
+  host on an `https` URL, accept the hub's certificate when it is one of
+  the certificates of `--hub-cert FILE` (pinned: its names do not
+  matter), or, over TCP, when it is for HOST and signed by a CA of that
+  file or of the system. Over `tls+unix:` there is no name: only a pinned
+  certificate. The default of `--hub-cert` is the generated `hub.crt` of
+  the user, when it exists, so an agent of the hub's user on the hub's
+  machine needs nothing. The agent reads the file again at each
+  connection. The commands of the host trust the `cert` of the hub file.
+- The agents do not have certificates: the token authenticates them (see
+  "Identities" in the steps for the plan).
 
 ### Resume
 
@@ -558,7 +592,9 @@ The protocol is newline-delimited JSON on one connection:
 | `{"op":"release"}` | new → running | The new hub ends in order: the old hub must not take the listeners back. |
 
 A listener's name is its option as given on the command line: `http:ADDR`,
-`agents:unix:PATH`, `agents:tcp:ADDR`, and `control`.
+`https:ADDR`, `agents:unix:PATH`, `agents:tcp:ADDR`, `agents:tls:ADDR`,
+`agents:tls+unix:PATH`, and `control`. A TLS listener passes as its socket:
+the new hub does TLS on it with its own certificate.
 
 The running hub, on a takeover with the right token:
 
@@ -714,8 +750,10 @@ would end the new one.
 
 All `/api/` calls need the token: cookie `claude_hub_token`, or
 `Authorization: Bearer TOKEN`. `GET /?token=TOKEN` sets the cookie
-(`HttpOnly`, `SameSite=Strict`) and redirects to `/`. The `Host` header must
-be a loopback name or address (protection against DNS rebinding).
+(`HttpOnly`, `SameSite=Strict`, and `Secure` over HTTPS) and redirects to
+`/`. Over plain HTTP, the `Host` header must be a loopback name or address
+(protection against DNS rebinding). Over HTTPS it can be any name: a
+rebound name does not match the certificate, and the browser stops.
 
 | Method, path | Body | Result |
 |---|---|---|
@@ -940,7 +978,7 @@ the stream-json protocol.
    Claude's answer.
 4. Agents connect over a unix socket, over TCP, and over stdio (`--launch`).
 5. A wrong agent token is refused. An API call without the token gets 401.
-   A non-loopback `Host` header gets 403.
+   A non-loopback `Host` header gets 403 over plain HTTP.
 6. The agent runs Claude through a wrapper command (`--claude`).
 7. The GUI is served, and `app.js` has valid syntax.
 8. After a hub restart, the agent connects again, the new hub shows the
@@ -1054,6 +1092,12 @@ the stream-json protocol.
     it: an `--agents` of the command line adds a listener to the ones of
     the file, an `--http` of the command line replaces the one of the
     file. `--no-config` ignores the file; an unknown key is an error.
+38. A hub with `--https` and `tls:` and `tls+unix:` agent listeners, and
+    no certificate, generates one in `$XDG_CONFIG_HOME/claude-hub` and uses
+    it again at the next start and after a handoff. Agents that trust it
+    (`--hub-cert`, or the default file) run sessions; an agent that trusts
+    another certificate does not connect. `claude-hub vk` reaches a hub
+    that serves only HTTPS through the hub file. `--log FILE` gets the log.
 
 ## Open questions
 

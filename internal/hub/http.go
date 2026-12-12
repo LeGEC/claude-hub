@@ -163,7 +163,9 @@ func (h *Hub) guard(next http.Handler) http.Handler {
 		// No frame may load a URL: a rendered view cannot navigate itself
 		// to send data out. A srcdoc frame inherits this policy too.
 		w.Header().Set("Content-Security-Policy", "frame-src 'none'")
-		if !loopbackHost(r.Host) {
+		// DNS rebinding cannot reach a TLS listener: the browser checks the
+		// certificate against the name of the attacker's page, and fails.
+		if r.TLS == nil && !loopbackHost(r.Host) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
@@ -172,7 +174,8 @@ func (h *Hub) guard(next http.Handler) http.Handler {
 				http.Error(w, "bad token", http.StatusUnauthorized)
 				return
 			}
-			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: t, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: t, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
+				Secure: r.TLS != nil})
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}

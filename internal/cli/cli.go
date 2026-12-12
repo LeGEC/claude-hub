@@ -18,6 +18,7 @@ import (
 	"syscall"
 
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"path/filepath"
@@ -31,9 +32,10 @@ import (
 )
 
 const usage = `usage:
-  claude-hub hub   [--http ADDR] [--agents unix:PATH|tcp:ADDR]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
+  claude-hub hub   [--http ADDR] [--https ADDR] [--tls-cert FILE --tls-key FILE] [--log FILE|stdout|stderr]
+                   [--agents unix:PATH|tcp:ADDR|tls:ADDR|tls+unix:PATH]... [--launch NAME=COMMAND]... [--vk VM]... [--control PATH]
                    [--orphan-timeout D] [--allow-self-upgrade] [--vk-allow-self-upgrade] [--upgrade-from PATH] [--previous PATH] [--probation D] [--check]
-  claude-hub agent --hub unix:PATH|tcp:HOST:PORT|stdio [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
+  claude-hub agent --hub unix:PATH|tcp:HOST:PORT|tls:HOST:PORT|tls+unix:PATH|stdio [--hub-cert FILE] [--name NAME] [--claude COMMAND] [--plugin-dir DIR]
                    [--orphan-timeout D] [--state-dir DIR] [--allow-self-upgrade]
   claude-hub vk    [--hub URL] [--name NAME] [--user USER] [--claude COMMAND] [--orphan-timeout D] [--allow-self-upgrade] VM
   claude-hub vk    [--hub URL] [--name NAME] --stop VM
@@ -54,6 +56,13 @@ adds to the values of the file:
   http = "127.0.0.1:8765"
   agents = ["unix:/run/user/1000/claude-hub.sock"]
   allow-self-upgrade = true
+
+The hub serves the GUI over HTTPS with --https, and the agents in TLS on the
+tls: and tls+unix: listeners, with the certificate of --tls-cert, else a
+self-signed one that it generates once in $XDG_CONFIG_HOME/claude-hub
+(hub.crt, hub.key). An agent trusts the hub's certificate if it is the one
+of --hub-cert (default: that hub.crt, if it exists), or if a CA of that
+file or of the system signed it for the host name.
 
 The token comes from CLAUDE_HUB_TOKEN, else from the configuration file
 ([hub] token, then token, for the hub). The hub takes the one of the hub file
@@ -120,13 +129,53 @@ type multiFlag []string
 func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
-// splitAddr parses "unix:PATH" or "tcp:ADDR".
-func splitAddr(s string) (network, addr string, err error) {
-	network, addr, ok := strings.Cut(s, ":")
-	if !ok || (network != "unix" && network != "tcp") || addr == "" {
-		return "", "", fmt.Errorf("bad address %q: want unix:PATH or tcp:HOST:PORT", s)
+// splitAddr parses "unix:PATH", "tcp:ADDR", "tls:ADDR" or "tls+unix:PATH"
+// into the network of net.Listen and net.Dial, the address, and whether
+// the connection is in TLS.
+func splitAddr(s string) (network, addr string, useTLS bool, err error) {
+	scheme, addr, ok := strings.Cut(s, ":")
+	switch scheme {
+	case "unix", "tcp":
+		network = scheme
+	case "tls":
+		network, useTLS = "tcp", true
+	case "tls+unix":
+		network, useTLS = "unix", true
+	default:
+		ok = false
 	}
-	return network, addr, nil
+	if !ok || addr == "" {
+		return "", "", false, fmt.Errorf("bad address %q: want unix:PATH, tcp:HOST:PORT, tls:HOST:PORT or tls+unix:PATH", s)
+	}
+	return network, addr, useTLS, nil
+}
+
+// tlsHandshakeTimeout bounds the TLS handshake of an agent with the hub.
+const tlsHandshakeTimeout = 10 * time.Second
+
+// hostOf is the host of HOST:PORT, or addr.
+func hostOf(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return addr
+}
+
+// setLog sends the log of the hub to stderr, stdout, or the end of a file.
+func setLog(to string) error {
+	switch to {
+	case "", "stderr":
+		log.SetOutput(os.Stderr)
+	case "stdout":
+		log.SetOutput(os.Stdout)
+	default:
+		f, err := os.OpenFile(to, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		if err != nil {
+			return fmt.Errorf("--log: %w", err)
+		}
+		log.SetOutput(f) // open until the hub exits
+	}
+	return nil
 }
 
 // Handoff timeouts: see "Hub handoff" in design/SPEC.md.
@@ -147,12 +196,14 @@ var HandoffReady = 15 * time.Second
 
 // hubRun is a hub command: its options, and the hub.
 type hubRun struct {
-	httpAddr, control         string
+	httpAddr, httpsAddr       string
+	control                   string
 	agentAddrs, launches, vks []string
 	started                   []string // the agents of the command line, by name
 	token                     string
 	probation                 time.Duration
-	info                      hubInfo // for the hub file; the URL comes with the listener
+	info                      hubInfo          // for the hub file; the URL comes with the listener
+	cert                      *tls.Certificate // of the TLS listeners, or nil
 	h                         *hub.Hub
 }
 
@@ -161,11 +212,15 @@ func runHub(ctx context.Context, args []string) error {
 	self, _ := os.Executable()
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
 	r := &hubRun{}
-	fs.StringVar(&r.httpAddr, "http", "127.0.0.1:8765", "GUI and API listen address")
+	fs.StringVar(&r.httpAddr, "http", "127.0.0.1:8765", "GUI and API listen address ('' for none)")
+	fs.StringVar(&r.httpsAddr, "https", "", "GUI and API listen address over HTTPS (default: none)")
+	tlsCert := fs.String("tls-cert", "", "certificate of the HTTPS and TLS listeners, with --tls-key (default: a self-signed one, generated in $XDG_CONFIG_HOME/claude-hub)")
+	tlsKey := fs.String("tls-key", "", "key of --tls-cert")
+	logTo := fs.String("log", "stderr", "where the hub logs: a file (appended), stdout or stderr")
 	fs.StringVar(&r.control, "control", defaultControlPath(), "control socket, for the handoff to a new hub ('' to turn it off)")
 	var agentAddrs, launches, vks multiFlag
 	fs.Var(&vks, "vk", "VM: start an agent inside this vk microVM (repeatable)")
-	fs.Var(&agentAddrs, "agents", "agent listener, unix:PATH or tcp:ADDR (repeatable)")
+	fs.Var(&agentAddrs, "agents", "agent listener, unix:PATH, tcp:ADDR, tls:ADDR or tls+unix:PATH (repeatable)")
 	fs.Var(&launches, "launch", "NAME=COMMAND: start an agent that speaks on its stdio (repeatable)")
 	orphan := fs.String("orphan-timeout", "", "the --orphan-timeout of the agents started in vk microVMs (default: the agent's)")
 	selfUpgrade := fs.Bool("allow-self-upgrade", false, "let the hub replace itself on request (claude-hub upgrade [--revert], the GUI's Restart on new build and Revert); without it, it refuses")
@@ -199,14 +254,48 @@ func runHub(ctx context.Context, args []string) error {
 		}
 		r.started = append(r.started, name)
 	}
+	needTLS := r.httpsAddr != ""
+	var certHosts []string // the hosts of the TLS listeners, for a generated certificate
+	if needTLS {
+		certHosts = append(certHosts, hostOf(r.httpsAddr))
+	}
 	for _, a := range agentAddrs {
-		if _, _, err := splitAddr(a); err != nil {
+		network, addr, useTLS, err := splitAddr(a)
+		if err != nil {
 			return err
 		}
+		if useTLS {
+			needTLS = true
+			if network == "tcp" {
+				certHosts = append(certHosts, hostOf(addr))
+			}
+		}
+	}
+	if r.httpAddr == "" && r.httpsAddr == "" {
+		return errors.New("no GUI listener: give --http or --https")
+	}
+	if (*tlsCert != "" || *tlsKey != "") && !needTLS {
+		return errors.New("--tls-cert and --tls-key are for --https and the tls: and tls+unix: agent listeners")
 	}
 	if *check {
+		if *tlsCert != "" || *tlsKey != "" {
+			if _, _, err := hubCert(*tlsCert, *tlsKey, nil); err != nil {
+				return err
+			}
+		}
 		fmt.Println("ok")
 		return nil
+	}
+	if err := setLog(*logTo); err != nil {
+		return err
+	}
+	if needTLS {
+		cert, file, err := hubCert(*tlsCert, *tlsKey, certHosts)
+		if err != nil {
+			return err
+		}
+		r.cert, r.info.Cert = &cert, file
+		log.Printf("TLS: certificate %s (SHA-256 %s)", file, fingerprint(cert.Leaf))
 	}
 	if r.token, err = cfg.hubToken(); err != nil {
 		return err
@@ -218,7 +307,7 @@ func runHub(ctx context.Context, args []string) error {
 		r.token = hub.NewToken()
 	}
 	hash, _ := build.Hash()
-	r.info = hubInfo{Token: r.token, PID: os.Getpid(), Build: hash, Binary: self, Args: args}
+	r.info = hubInfo{Token: r.token, PID: os.Getpid(), Build: hash, Binary: self, Args: args, Cert: r.info.Cert}
 
 	// Take over from a running hub, before listening. The startup lock
 	// is held until the control socket accepts, so that two hubs that start
@@ -284,7 +373,7 @@ func (r *hubRun) serve(ctx context.Context, ls *listeners, pred *handoff.Takeove
 		}
 	}()
 	for _, a := range r.agentAddrs {
-		network, addr, err := splitAddr(a)
+		network, addr, useTLS, err := splitAddr(a)
 		if err != nil {
 			return nil, err
 		}
@@ -292,15 +381,30 @@ func (r *hubRun) serve(ctx context.Context, ls *listeners, pred *handoff.Takeove
 		if err != nil {
 			return nil, err
 		}
-		own["agents:"+a] = ln
+		own["agents:"+a] = ln // the socket itself: a handoff passes it on
 		log.Printf("agents: listening on %s", a)
+		if useTLS {
+			ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{*r.cert}, MinVersion: tls.VersionTLS13})
+		}
 		go func() { _ = h.ServeAgents(ln) }()
 	}
-	ln, err := ls.listen("http:"+r.httpAddr, "tcp", r.httpAddr)
-	if err != nil {
-		return nil, err
+	// The GUI listeners: plain HTTP, HTTPS, or both.
+	type guiListener struct {
+		ln     net.Listener
+		scheme string
 	}
-	own["http:"+r.httpAddr] = ln
+	var gui []guiListener
+	for _, g := range []struct{ scheme, addr string }{{"http", r.httpAddr}, {"https", r.httpsAddr}} {
+		if g.addr == "" {
+			continue
+		}
+		ln, err := ls.listen(g.scheme+":"+g.addr, "tcp", g.addr)
+		if err != nil {
+			return nil, err
+		}
+		own[g.scheme+":"+g.addr] = ln
+		gui = append(gui, guiListener{ln, g.scheme})
+	}
 	var ctl *net.UnixListener
 	if r.control != "" {
 		l, err := ls.listen(handoff.Control, "unix", r.control)
@@ -337,6 +441,9 @@ func (r *hubRun) serve(ctx context.Context, ls *listeners, pred *handoff.Takeove
 	streams, endStreams := context.WithCancel(ctx)
 	defer endStreams()
 	srv := &http.Server{Handler: h.Handler(), BaseContext: func(net.Listener) context.Context { return streams }}
+	if r.cert != nil {
+		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{*r.cert}, MinVersion: tls.VersionTLS12}
+	}
 	defer context.AfterFunc(ctx, func() { _ = srv.Close() })()
 
 	type handed struct {
@@ -377,16 +484,38 @@ func (r *hubRun) serve(ctx context.Context, ls *listeners, pred *handoff.Takeove
 	}
 	unlock() // the control socket accepts: the next hub can take over
 
+	// The commands of the host use the first GUI listener: plain HTTP when
+	// there is one, which needs no certificate.
 	info := r.info
-	info.URL = "http://" + guiHost(ln.Addr())
+	info.URL = gui[0].scheme + "://" + guiHost(gui[0].ln.Addr())
+	if gui[0].scheme == "http" {
+		info.Cert = ""
+	}
 	removeHubFile := writeHubFile(info)
-	fmt.Fprintf(os.Stderr, "claude-hub: GUI at http://%s/?token=%s\n", guiHost(ln.Addr()), r.token)
+	for _, g := range gui {
+		line := fmt.Sprintf("claude-hub: GUI at %s://%s/?token=%s", g.scheme, guiHost(g.ln.Addr()), r.token)
+		fmt.Fprintln(os.Stderr, line) // scripts wait for it, whatever --log is
+		if log.Writer() != os.Stderr {
+			log.Print(line)
+		}
+	}
 	if pred != nil {
 		if err := pred.Ready(); err != nil {
 			log.Printf("handoff: ready not sent to the old hub: %v", err)
 		}
 	}
-	err = srv.Serve(ln)
+	served := make(chan error, len(gui))
+	for _, g := range gui {
+		go func() {
+			if g.scheme == "https" {
+				served <- srv.ServeTLS(g.ln, "", "")
+			} else {
+				served <- srv.Serve(g.ln)
+			}
+		}()
+	}
+	// A shutdown or a handoff ends all of them; another error ends the hub.
+	err = <-served
 	if handingOver.Load() {
 		// The new hub owns the listeners and rewrites the hub file.
 		res := <-handedOver
@@ -522,7 +651,8 @@ func guiHost(a net.Addr) string {
 
 func runAgent(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
-	hubAddr := fs.String("hub", "", "hub address: unix:PATH, tcp:HOST:PORT or stdio")
+	hubAddr := fs.String("hub", "", "hub address: unix:PATH, tcp:HOST:PORT, tls:HOST:PORT, tls+unix:PATH or stdio")
+	hubCertFile := fs.String("hub-cert", "", "with tls: and tls+unix:, the hub's certificate, or the CA that signed it (default: $XDG_CONFIG_HOME/claude-hub/hub.crt if it exists, and the system's CAs)")
 	name := fs.String("name", "", "agent name (default: host name)")
 	claude := fs.String("claude", "claude", "command that runs claude, split on spaces (may be a sandbox wrapper)")
 	pluginDir := fs.String("plugin-dir", "", "where to write the plugin that claude loads (default: a temporary directory)")
@@ -591,9 +721,18 @@ func runAgent(ctx context.Context, args []string) error {
 		log.Printf("agent daemon %q (pid %d): listening on %s", cfg.Name, os.Getpid(), ln.Addr())
 		return a.Listen(ctx, ln)
 	}
-	network, addr, err := splitAddr(*hubAddr)
+	network, addr, useTLS, err := splitAddr(*hubAddr)
 	if err != nil {
 		return err
+	}
+	serverName := ""
+	if network == "tcp" {
+		serverName = hostOf(addr)
+	}
+	if useTLS { // the trust is read again at each connection: a hub can get a new certificate
+		if _, err := clientTLS(serverName, trustedCertFile(*hubCertFile)); err != nil {
+			return err
+		}
 	}
 	a, _, err := newAgent()
 	if err != nil {
@@ -603,6 +742,21 @@ func runAgent(ctx context.Context, args []string) error {
 		c, err := net.Dial(network, addr)
 		if err != nil {
 			return nil, err
+		}
+		if useTLS {
+			conf, err := clientTLS(serverName, trustedCertFile(*hubCertFile))
+			if err != nil {
+				c.Close()
+				return nil, err
+			}
+			tc := tls.Client(c, conf)
+			_ = tc.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
+			if err := tc.Handshake(); err != nil {
+				c.Close()
+				return nil, fmt.Errorf("TLS with the hub: %w", err)
+			}
+			_ = tc.SetDeadline(time.Time{})
+			c = tc
 		}
 		return wire.NewConn(c, c, c), nil
 	})
@@ -616,6 +770,7 @@ type hubInfo struct {
 	Build  string   `json:"build,omitempty"`  // hash of the hub's binary
 	Binary string   `json:"binary,omitempty"` // its path
 	Args   []string `json:"args,omitempty"`   // the options of the hub command
+	Cert   string   `json:"cert,omitempty"`   // with an https URL: the hub's certificate file
 }
 
 // defaultPreviousPath is the default of --previous: in the user cache
@@ -735,7 +890,15 @@ func (info hubInfo) call(ctx context.Context, method, path string, body any) ([]
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+info.Token)
-	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	client := &http.Client{Timeout: 5 * time.Minute}
+	if req.URL.Scheme == "https" {
+		conf, err := clientTLS(req.URL.Hostname(), trustedCertFile(info.Cert))
+		if err != nil {
+			return nil, err
+		}
+		client.Transport = &http.Transport{TLSClientConfig: conf}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
