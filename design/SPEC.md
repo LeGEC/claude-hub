@@ -342,7 +342,7 @@ the list, `exited`.
   wire protocol on its stdin/stdout.
 - `--vk VM` (repeatable) starts an agent inside a vk microVM.
 - `--http ADDR` (default `127.0.0.1:8765`), token from `CLAUDE_HUB_TOKEN`,
-  else from the hub file, else generated at startup. The hub prints the GUI URL with the token, and
+  else from the configuration file, else from the hub file, else generated at startup. The hub prints the GUI URL with the token, and
   writes the **hub file**, `$XDG_RUNTIME_DIR/claude-hub.json` (mode 0600;
   removed at exit, except after a handoff), so that a command on the host
   finds the running hub: `{url, token, pid, build, binary, args}`, where
@@ -371,6 +371,36 @@ the list, `exited`.
   | `permission` | At least one other permission prompt is pending. |
   | `working` | A user message was sent and no `result` came after it. |
   | `idle` | Otherwise: Claude waits for a message. |
+
+### Configuration file
+
+Each command but `version` reads a TOML file: `--config-file PATH` (it must
+exist), else the first that exists of
+`$XDG_CONFIG_HOME/claude-hub/claude-hub.toml` (default
+`~/.config/claude-hub/claude-hub.toml`) and `/etc/claude-hub/claude-hub.toml`.
+`--no-config` reads none; it excludes `--config-file`.
+
+```toml
+token = "..."            # the token of every command
+[hub]
+token = "..."            # the hub's, instead of the one above
+http = "127.0.0.1:8765"
+agents = ["unix:/run/user/1000/claude-hub.sock", "tcp:127.0.0.1:8766"]
+allow-self-upgrade = true
+probation = "1m"
+```
+
+- A key of `[hub]` is an option of `hub`, without `--`, with its value: a
+  string, a number or a boolean; a list for a repeatable option
+  (`agents`, `launch`, `vk`). `config-file`, `no-config` and `check` are
+  not keys.
+- A single option of the command line wins over the file. A repeatable one
+  adds to the values of the file, which come first.
+- `CLAUDE_HUB_TOKEN` wins over the token of the file.
+- An unknown key, or a value that the option refuses, is an error, also
+  with `hub --check`.
+- A hub that upgrades itself starts the new build with the same options,
+  so the new hub reads the file again.
 
 ### Resume
 
@@ -1020,6 +1050,10 @@ the stream-json protocol.
 36. A stop, and a shutdown, end a session whose Claude started a process
     outside its process group that keeps stdout open: within 2 s, with an
     exit entry that says so; the agent of a shutdown exits.
+37. A hub with a configuration file takes its token and its options from
+    it: an `--agents` of the command line adds a listener to the ones of
+    the file, an `--http` of the command line replaces the one of the
+    file. `--no-config` ignores the file; an unknown key is an error.
 
 ## Open questions
 

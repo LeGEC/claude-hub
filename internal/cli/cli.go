@@ -39,9 +39,25 @@ const usage = `usage:
   claude-hub vk    [--hub URL] [--name NAME] --stop VM
   claude-hub upgrade [--hub URL] [--agent NAME | --revert]
   claude-hub version
+Each command but version also takes [--config-file PATH | --no-config].
 
-The token comes from CLAUDE_HUB_TOKEN. The hub takes the one of the hub file
-($XDG_RUNTIME_DIR/claude-hub.json), or generates one, if it is unset.
+The configuration file is --config-file, else the first that exists of
+$XDG_CONFIG_HOME/claude-hub/claude-hub.toml (default
+~/.config/claude-hub/claude-hub.toml) and /etc/claude-hub/claude-hub.toml;
+--no-config reads none. It holds a token and a [hub] section, whose keys
+are the options of "hub" (without --), and token, the hub's own. An option
+of the command line wins, but a repeatable one (--agents, --launch, --vk)
+adds to the values of the file:
+
+  token = "..."
+  [hub]
+  http = "127.0.0.1:8765"
+  agents = ["unix:/run/user/1000/claude-hub.sock"]
+  allow-self-upgrade = true
+
+The token comes from CLAUDE_HUB_TOKEN, else from the configuration file
+([hub] token, then token, for the hub). The hub takes the one of the hub file
+($XDG_RUNTIME_DIR/claude-hub.json), or generates one, if it has none.
 A new hub takes over the listeners of the hub that runs on the same control
 socket (default $XDG_RUNTIME_DIR/claude-hub.ctl), if it has its token.
 "vk" asks the running hub to start an agent inside the vk microVM. Without
@@ -158,7 +174,15 @@ func runHub(ctx context.Context, args []string) error {
 	previous := fs.String("previous", defaultPreviousPath(), "where an upgrade keeps the running binary, for `claude-hub upgrade --revert` ('' for no revert)")
 	fs.DurationVar(&r.probation, "probation", time.Minute, "after a handoff, how long this hub watches the new hub, to take the service back if it ends")
 	check := fs.Bool("check", false, "check the options, print ok and exit")
+	cf := addConfigFlags(fs)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := cf.load()
+	if err != nil {
+		return err
+	}
+	if err := cfg.apply(fs, "hub", cfg.Hub, "token"); err != nil {
 		return err
 	}
 	if *orphan != "" {
@@ -184,7 +208,9 @@ func runHub(ctx context.Context, args []string) error {
 		fmt.Println("ok")
 		return nil
 	}
-	r.token = os.Getenv("CLAUDE_HUB_TOKEN")
+	if r.token, err = cfg.hubToken(); err != nil {
+		return err
+	}
 	if r.token == "" {
 		r.token = readHubFile().Token
 	}
@@ -417,7 +443,7 @@ func (ls *listeners) takeOver(control, token string) (*handoff.Takeover, error) 
 		stale.Kill(staleGrace)
 		ls.forced = true
 	case errors.Is(err, handoff.ErrRefused):
-		return nil, fmt.Errorf("a hub runs on %s and %v (set CLAUDE_HUB_TOKEN to its token)", control, err)
+		return nil, fmt.Errorf("a hub runs on %s and %v (set CLAUDE_HUB_TOKEN, or the token of the configuration file, to its token)", control, err)
 	default:
 		return nil, fmt.Errorf("take over the running hub: %w", err)
 	}
@@ -504,10 +530,15 @@ func runAgent(ctx context.Context, args []string) error {
 	stateDir := fs.String("state-dir", "", "directory of the session logs, of the binaries of an upgrade and, with --hub stdio, of the daemon's socket (default: claude-hub in the user cache directory)")
 	daemon := fs.Bool("daemon", false, "internal: be the daemon of --hub stdio")
 	selfUpgrade := fs.Bool("allow-self-upgrade", false, "let the hub replace this agent's binary in place (claude-hub upgrade --agent); without it, the agent refuses")
+	cf := addConfigFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg := agent.Config{Name: *name, Token: os.Getenv("CLAUDE_HUB_TOKEN"), Claude: strings.Fields(*claude),
+	file, err := cf.load()
+	if err != nil {
+		return err
+	}
+	cfg := agent.Config{Name: *name, Token: file.token(), Claude: strings.Fields(*claude),
 		PluginDir: *pluginDir, OrphanTimeout: *orphan, AllowSelfUpgrade: *selfUpgrade}
 	if cfg.Name == "" {
 		cfg.Name, _ = os.Hostname()
@@ -628,7 +659,7 @@ func writeHubFile(info hubInfo) (remove func()) {
 
 func runVK(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("vk", flag.ContinueOnError)
-	hubURL := fs.String("hub", "", "hub URL, with the token in CLAUDE_HUB_TOKEN (default: the hub in $XDG_RUNTIME_DIR/claude-hub.json)")
+	hubURL := fs.String("hub", "", "hub URL, with the token of CLAUDE_HUB_TOKEN or of the configuration file (default: the hub in $XDG_RUNTIME_DIR/claude-hub.json)")
 	var o hub.VKOptions
 	fs.StringVar(&o.Name, "name", "", "agent name (default: the VM)")
 	fs.StringVar(&o.User, "user", "", "guest user that runs the agent (default: the one of `vk exec`)")
@@ -636,14 +667,19 @@ func runVK(ctx context.Context, args []string) error {
 	fs.StringVar(&o.OrphanTimeout, "orphan-timeout", "", "the agent exits after this long with no hub (default: the hub's, else 30m)")
 	fs.BoolVar(&o.AllowSelfUpgrade, "allow-self-upgrade", false, "the agent's --allow-self-upgrade (default: the hub's --vk-allow-self-upgrade)")
 	stop := fs.Bool("stop", false, "end the agent of the VM, and its sessions")
+	cf := addConfigFlags(fs)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := cf.load()
+	if err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
 		return errors.New("vk: want exactly one VM, after the options")
 	}
 	o.VM = fs.Arg(0)
-	info, err := findHub(*hubURL)
+	info, err := findHub(*hubURL, cfg.token())
 	if err != nil {
 		return err
 	}
@@ -671,14 +707,14 @@ func runVK(ctx context.Context, args []string) error {
 	return nil
 }
 
-// findHub returns the hub at url with the token of CLAUDE_HUB_TOKEN, or,
-// with no url, the hub of the hub file.
-func findHub(url string) (hubInfo, error) {
-	info := hubInfo{URL: url, Token: os.Getenv("CLAUDE_HUB_TOKEN")}
+// findHub returns the hub at url with token (CLAUDE_HUB_TOKEN, or the one
+// of the configuration file), or, with no url, the hub of the hub file.
+func findHub(url, token string) (hubInfo, error) {
+	info := hubInfo{URL: url, Token: token}
 	if info.URL == "" {
 		data, err := os.ReadFile(hubFilePath())
 		if err != nil {
-			return info, fmt.Errorf("no running hub found (%v): start one, or use --hub URL and CLAUDE_HUB_TOKEN", err)
+			return info, fmt.Errorf("no running hub found (%v): start one, or use --hub URL and a token", err)
 		}
 		if err := json.Unmarshal(data, &info); err != nil {
 			return info, fmt.Errorf("%s: %w", hubFilePath(), err)
@@ -719,10 +755,15 @@ const upgradeWait = 60 * time.Second
 // hub at the same URL runs that build.
 func runUpgrade(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
-	hubURL := fs.String("hub", "", "hub URL, with the token in CLAUDE_HUB_TOKEN (default: the hub in $XDG_RUNTIME_DIR/claude-hub.json)")
+	hubURL := fs.String("hub", "", "hub URL, with the token of CLAUDE_HUB_TOKEN or of the configuration file (default: the hub in $XDG_RUNTIME_DIR/claude-hub.json)")
 	agentName := fs.String("agent", "", "upgrade this agent in place, not the hub")
 	revert := fs.Bool("revert", false, "start the hub's previous build (the one before its last upgrade), not its --upgrade-from")
+	cf := addConfigFlags(fs)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := cf.load()
+	if err != nil {
 		return err
 	}
 	if *revert && *agentName != "" {
@@ -731,7 +772,7 @@ func runUpgrade(ctx context.Context, args []string) error {
 	if fs.NArg() != 0 {
 		return errors.New("upgrade: unexpected argument (the hub's --upgrade-from names the binary)")
 	}
-	info, err := findHub(*hubURL)
+	info, err := findHub(*hubURL, cfg.token())
 	if err != nil {
 		return err
 	}

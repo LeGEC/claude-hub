@@ -27,6 +27,9 @@ import (
 const roleEnv = "CLAUDE_HUB_TEST_ROLE"
 
 func TestMain(m *testing.M) {
+	// No configuration file of the machine: XDG_CONFIG_HOME is a temporary
+	// directory below, which the processes of the tests inherit.
+	cli.SystemConfig = ""
 	switch os.Getenv(roleEnv) {
 	case "fakeclaude":
 		os.Exit(fakeClaude())
@@ -44,7 +47,8 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("TMPDIR", tmp)
-	os.Setenv("XDG_CACHE_HOME", tmp) // the default state directory of the agents
+	os.Setenv("XDG_CACHE_HOME", tmp)  // the default state directory of the agents
+	os.Setenv("XDG_CONFIG_HOME", tmp) // no configuration file of the user
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
 	os.Exit(code)

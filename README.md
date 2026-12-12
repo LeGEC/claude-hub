@@ -30,6 +30,22 @@ export CLAUDE_HUB_TOKEN=$(openssl rand -hex 16)
 The agents need the same `CLAUDE_HUB_TOKEN`, except the ones that the hub
 starts with `--launch`.
 
+The token and the hub's options can also be in a configuration file,
+`~/.config/claude-hub/claude-hub.toml` (or
+`/etc/claude-hub/claude-hub.toml`, or `--config-file PATH`; `--no-config`
+to read none):
+
+```toml
+token = "..."
+[hub]
+agents = ["unix:/run/user/1000/claude-hub.sock"]
+allow-self-upgrade = true
+```
+
+A key of `[hub]` is a `hub` option without `--`. An option of the command
+line wins, except a repeatable one (`--agents`, `--launch`, `--vk`): it
+adds to the list of the file. `CLAUDE_HUB_TOKEN` wins over the file's token.
+
 `task start` builds, starts the hub in the background (log in
 `$XDG_RUNTIME_DIR/claude-hub.log`) and prints the URL. A hub that starts
 takes over from the running one, so the same command restarts the hub on a
@@ -95,7 +111,7 @@ as `vk exec` does. The hub binary must run in the guest: build it with
 
 `claude-hub vk` finds the hub through `$XDG_RUNTIME_DIR/claude-hub.json`,
 which the hub writes (URL and token, mode 0600). With `--hub URL`, it uses
-`CLAUDE_HUB_TOKEN` instead.
+`CLAUDE_HUB_TOKEN`, else the token of the configuration file, instead.
 
 ### Rendered views
 

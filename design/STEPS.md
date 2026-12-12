@@ -365,7 +365,28 @@
 - Not covered: a real bwrap (nested bwrap fails in the dev VM).
 - Status: done.
 
-## 18. Identities (planned)
+## 18. Configuration file
+
+- Goal: acceptance criterion 37: the hub's options and the token in a
+  TOML file, so that a hub starts with no option.
+- Done: `internal/cli/config.go` (BurntSushi/toml, the first dependency):
+  `--config-file PATH`, else
+  `$XDG_CONFIG_HOME/claude-hub/claude-hub.toml`, else
+  `/etc/claude-hub/claude-hub.toml`; `--no-config`; in every command. A
+  key of `[hub]` is an option of `hub`: a single one of the command line
+  wins, a repeatable one adds to the list of the file. `token`, and the
+  hub's `[hub] token`, come after `CLAUDE_HUB_TOKEN`. An unknown key, or a
+  list for a single option, is an error.
+- Verified: unit `TestConfigApply`, `TestConfigApplyErrors`,
+  `TestConfigLoad` (the order of the files, `--no-config`),
+  `TestConfigToken`, `TestHubCheckConfig`; e2e `TestHubConfigFile` (the
+  token of the file, both agent listeners, the port of the command line).
+  The tests read no file of the machine (`cli.SystemConfig`,
+  `XDG_CONFIG_HOME`). By hand: a hub from a file with `[hub] token`.
+- Not covered: options of `agent` in the file (only its token).
+- Status: done.
+
+## 19. Identities (planned)
 
 - Goal: each side has an Ed25519 key, and a list of the peers it trusts.
 - Plan: `internal/identity`: key generated at the first start (hub:
@@ -373,7 +394,7 @@
   fingerprint `SHA256:…`; `known_agents.json` (name → key) on the hub,
   `known_hubs.json` on the agent.
 
-## 19. Authenticated handshake (planned)
+## 20. Authenticated handshake (planned)
 
 - Goal: each side proves its key; an agent name belongs to its key.
 - Plan: `hello` and `welcome` carry the key and a nonce, the hub signs
@@ -381,7 +402,7 @@
   name with another key is refused and does not replace the connected
   agent. No compatibility: the frames are mandatory.
 
-## 20. TLS transports (planned)
+## 21. TLS transports (planned)
 
 - Goal: an agent link across a network that is private and pinned.
 - Plan: `--agents tls:ADDR` and `tls+unix:PATH` on the hub, `--hub
@@ -389,7 +410,7 @@
   with a self-signed certificate of their key, checked against the trust
   list (no CA). `tcp:` stays in clear text, with a warning.
 
-## 21. Pairing (planned)
+## 22. Pairing (planned)
 
 - Goal: an unknown peer is trusted only after a validation on both sides.
 - Plan: an agent that does not know its hub starts the pairing by itself
